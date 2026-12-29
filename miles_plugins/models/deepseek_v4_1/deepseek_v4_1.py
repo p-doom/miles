@@ -31,6 +31,7 @@ from miles.kernels.hyper_connection.mhc import mhc_aggregate, mhc_mix
 from miles.kernels.position.rope import apply_rotary_emb
 from miles.kernels.quant.fake_quant import fake_quant_compressed_kv
 from miles.utils.hf_utils.config import load_hf_config
+from miles_plugins.models.deepseek_v4_1.packed_rows import packed_config
 from miles_plugins.models.deepseek_v4.ops.cp_utils import (
     all_gather_cp,
     get_freqs_cis_for_cp,
@@ -110,11 +111,7 @@ def v41_kv_source_layer(config, layer_id: int):
     ratio = config.csa_compress_ratios[layer_id]
     if not ratio:
         return None
-    return max(
-        layer
-        for layer in config.v41_kv_source_layer_ids
-        if layer <= layer_id and config.csa_compress_ratios[layer] == ratio
-    )
+    return max(layer for layer in config.v41_kv_source_layer_ids if layer <= layer_id and config.csa_compress_ratios[layer] == ratio)
 
 
 def v41_pipeline_bounds(config, vp_stage):
@@ -158,17 +155,8 @@ class V41CarryPlan:
         n_layers = config.num_layers
         ratios = config.csa_compress_ratios
         later = range(layer_id + 1, n_layers)
-        self.latent_keys = sorted(
-            {v41_kv_source_layer(config, layer) for layer in later if ratios[layer]} & set(range(layer_id + 1))
-        )
-        self.index_k_keys = sorted(
-            {
-                v41_kv_source_layer(config, layer)
-                for layer in later
-                if ratios[layer] and layer in config.v41_index_source_layer_ids
-            }
-            & set(range(layer_id + 1))
-        )
+        self.latent_keys = sorted({v41_kv_source_layer(config, layer) for layer in later if ratios[layer]} & set(range(layer_id + 1)))
+        self.index_k_keys = sorted({v41_kv_source_layer(config, layer) for layer in later if ratios[layer] and layer in config.v41_index_source_layer_ids} & set(range(layer_id + 1)))
         nxt = layer_id + 1
         self.topk = nxt < n_layers and ratios[nxt] > 0 and nxt not in config.v41_index_source_layer_ids
         cand = config.v41_candidate_source_layer_id
@@ -264,9 +252,7 @@ class V41HyperConnection(HyperConnectionModule):
     def _forward_normal(self, hidden_states):
         rt = get_runtime(self.config)
         s, b, _ = hidden_states.shape
-        hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(
-            hidden_states, self._fused_add_3_op
-        )
+        hs_for_mappings, hs_for_aggregate, hs_for_residual = BroadcastTensorFused.apply(hidden_states, self._fused_add_3_op)
         proj, r = self._projection_and_get_norm(hs_for_mappings)
         h_pre, h_post, h_res = self._compute_h(proj, r)
         h_res = self._sinkhorn_op(h_res.view(s, b, self.n, self.n), self.sinkhorn_iterations, self.sinkhorn_eps)
@@ -274,9 +260,7 @@ class V41HyperConnection(HyperConnectionModule):
         rt.pre = h_pre
         return aggregated, h_res, h_post, hs_for_residual
 
-    def fused_h_res_h_post_bda(
-        self, h_res, original_residual, h_post, layer_output_with_bias, dropout_prob, training, fused, manager=None
-    ):
+    def fused_h_res_h_post_bda(self, h_res, original_residual, h_post, layer_output_with_bias, dropout_prob, training, fused, manager=None):
         x, bias = layer_output_with_bias
         assert bias is None
         if HC_FUSED:
@@ -298,14 +282,10 @@ class V41TransformerLayer(HyperConnectionTransformerLayer):
                 config,
                 layer_id,
                 self.pg_collection.tp,
-                getattr(
-                    self.pg_collection, "cp", None
-                ),  # config-access-exempt: Megatron process-group collections may omit context parallelism
+                getattr(self.pg_collection, "cp", None),  # config-access-exempt: Megatron process-group collections may omit context parallelism
             )
         self.v41_is_last = self.layer_number == config.num_layers
-        self.v41_carry = getattr(
-            config, "v41_carry_state", False
-        )  # config-access-exempt: Megatron configurations without V4.1 carry support omit this extension
+        self.v41_carry = getattr(config, "v41_carry_state", False)  # config-access-exempt: Megatron configurations without V4.1 carry support omit this extension
         self.v41_plan = V41CarryPlan(config, layer_id) if self.v41_carry else None
         self.v41_base_cols = config.hidden_size * config.num_residual_streams
 
@@ -341,9 +321,7 @@ class DeepSeekV41Attention(MegatronModule):
             pg_collection = ProcessGroupCollection.use_mpu_process_groups(required_pgs=["tp"])
         self.pg_collection = pg_collection
         self.tp_group = pg_collection.tp
-        self.cp_group = (
-            pg_collection.cp if hasattr(pg_collection, "cp") else None
-        )  # config-access-exempt: Megatron process-group collections may omit context parallelism
+        self.cp_group = pg_collection.cp if hasattr(pg_collection, "cp") else None  # config-access-exempt: Megatron process-group collections may omit context parallelism
         self.cp_size = self.cp_group.size() if self.cp_group is not None else 1
 
         layer_id = layer_number - 1
@@ -370,11 +348,7 @@ class DeepSeekV41Attention(MegatronModule):
         self.is_index_source = layer_id in config.v41_index_source_layer_ids
         self.kv_source_layer = None
         if self.compress_ratio:
-            sources = [
-                layer
-                for layer in config.v41_kv_source_layer_ids
-                if layer <= layer_id and config.csa_compress_ratios[layer] == self.compress_ratio
-            ]
+            sources = [layer for layer in config.v41_kv_source_layer_ids if layer <= layer_id and config.csa_compress_ratios[layer] == self.compress_ratio]
             assert sources, f"layer {layer_id} has no kv_source layer"
             self.kv_source_layer = max(sources)
 
@@ -488,9 +462,7 @@ class DeepSeekV41Attention(MegatronModule):
         sequence_len_offset=None,
     ):
         if self.sequence_parallel:
-            hidden_states = gather_from_sequence_parallel_region(
-                hidden_states, tensor_parallel_output_grad=False, group=self.tp_group
-            )
+            hidden_states = gather_from_sequence_parallel_region(hidden_states, tensor_parallel_output_grad=False, group=self.tp_group)
         x = einops.rearrange(hidden_states, "s b d -> b s d")
         bsz, seqlen, _ = x.shape
         rd = self.rope_head_dim
@@ -499,14 +471,10 @@ class DeepSeekV41Attention(MegatronModule):
         cp = self.cp_size
         seqlen_global = seqlen * cp
         if cp > 1 and ratio:
-            assert (
-                seqlen % ratio == 0
-            ), f"context-parallel chunk {seqlen} must be a multiple of the compress ratio {ratio}"
+            assert seqlen % ratio == 0, f"context-parallel chunk {seqlen} must be a multiple of the compress ratio {ratio}"
 
         rope_base = self.config.csa_compress_rotary_base if ratio else self.config.rotary_base
-        freqs_full = wrapped_precompute_freqs_cis(self.config, rd, rope_base, not ratio, seqlen_global, x.device)[
-            :seqlen_global
-        ]
+        freqs_full = wrapped_precompute_freqs_cis(self.config, rd, rope_base, not ratio, seqlen_global, x.device)[:seqlen_global]
         freqs_cis = get_freqs_cis_for_cp(freqs_full, seqlen, cp, self.cp_group)
 
         qr = self.q_layernorm(self.linear_q_down_proj(x)[0])
@@ -542,9 +510,7 @@ class DeepSeekV41Attention(MegatronModule):
                 rt.latent[self.layer_id] = latent
             latent = rt.latent[self.kv_source_layer]
             if self.is_index_source:
-                topk_rel, candidates = self.core_attention.indexer(
-                    x, qr, rt.index_k[self.kv_source_layer], freqs_cis, compress_lens, rt.candidates
-                )
+                topk_rel, candidates = self.core_attention.indexer(x, qr, rt.index_k[self.kv_source_layer], freqs_cis, compress_lens, rt.candidates)
                 rt.topk = topk_rel
                 if candidates is not None:
                     rt.candidates = candidates
@@ -578,9 +544,7 @@ def _dsv41_attention_module_spec(config, backend=None):
 
 
 def _install_patches(config):
-    if getattr(
-        GPTModel.forward, "v41_patched", False
-    ):  # config-access-exempt: patch installation marker is attached to GPTModel.forward at runtime
+    if getattr(GPTModel.forward, "v41_patched", False):  # config-access-exempt: patch installation marker is attached to GPTModel.forward at runtime
         return
 
     original_contract = _transformer_block.learned_output_contract
@@ -608,9 +572,7 @@ def _install_patches(config):
     def input_expand(hidden_states, n):
         expanded = original_input_expand(hidden_states, n)
         rt = get_runtime(config)
-        if (
-            getattr(config, "v41_carry_state", False) and rt.input_ids is not None
-        ):  # config-access-exempt: Megatron configurations without V4.1 carry support omit this extension
+        if getattr(config, "v41_carry_state", False) and rt.input_ids is not None:  # config-access-exempt: Megatron configurations without V4.1 carry support omit this extension
             expanded = v41_pack_carry(expanded, rt, V41IdsOnlyPlan)
         return expanded
 
@@ -655,4 +617,9 @@ def get_dsv41_spec(args, config, vp_stage):
         layer_spec.module = V41TransformerLayer
         layer_spec.submodules.self_attention_hyper_connection = V41HyperConnection
         layer_spec.submodules.mlp_hyper_connection = V41HyperConnection
+    if packed_config(hf_config):
+        # Only the CUDA packed recipe imports the TE implementation.
+        from miles_plugins.models.deepseek_v4_1.mxfp4_experts import install_packed_experts
+
+        install_packed_experts(args, config, block_spec)
     return block_spec
