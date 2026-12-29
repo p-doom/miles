@@ -63,6 +63,8 @@ def load_packed(bridge, models, path: Path) -> None:
                     source = torch.cat(parts) if len(parts) > 1 else parts[0]
                     count += len(parts)
                     nbytes += source.numel()
+                    if count % (3 * bridge.config.num_moe_experts // bridge.mpu.ep_size) == 0:
+                        logger.info("EP rank %d read %d expert matrices", bridge.mpu.ep_rank, count)
                 else:
                     full = bridge._weight_to_mcore_format(local, parts)
                     split = bridge._weight_split_across_tp(local, full, target, bridge.mpu.tp_size)
@@ -74,4 +76,8 @@ def load_packed(bridge, models, path: Path) -> None:
             expected *= bridge.config.num_moe_experts // bridge.mpu.ep_size
             if count == 0 or count != expected:
                 raise ValueError(f"Expected {expected} routed matrices per shard, loaded {count}")
+            hf = bridge.hf_config
+            elements = count * hf.hidden_size * hf.moe_intermediate_size
+            if nbytes != (elements // 32) * 17:
+                raise ValueError(f"{nbytes} bytes for {elements} routed expert weights")
             logger.info("DeepSeek packed EP rank %d loaded %d matrices (%d bytes)", bridge.mpu.ep_rank, count, nbytes)

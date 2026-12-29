@@ -28,11 +28,17 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         "self_attention.linear_o_group_proj": ["layers.{layer_number}.attn.wo_a.weight"],
         "self_attention.linear_proj.weight": ["layers.{layer_number}.attn.wo_b.weight"],
         "self_attention.core_attention.attn_sink": ["layers.{layer_number}.attn.attn_sink"],
-        "self_attention.core_attention.compressor.linear_wkv.weight": ["layers.{layer_number}.attn.compressor.wkv.weight"],
-        "self_attention.core_attention.compressor.linear_wgate.weight": ["layers.{layer_number}.attn.compressor.wgate.weight"],
+        "self_attention.core_attention.compressor.linear_wkv.weight": [
+            "layers.{layer_number}.attn.compressor.wkv.weight"
+        ],
+        "self_attention.core_attention.compressor.linear_wgate.weight": [
+            "layers.{layer_number}.attn.compressor.wgate.weight"
+        ],
         "self_attention.core_attention.compressor.norm.weight": ["layers.{layer_number}.attn.compressor.norm.weight"],
         "self_attention.core_attention.indexer.linear_wq_b.weight": ["layers.{layer_number}.attn.indexer.wq_b.weight"],
-        "self_attention.core_attention.indexer.linear_weights_proj.weight": ["layers.{layer_number}.attn.indexer.weights_proj.weight"],
+        "self_attention.core_attention.indexer.linear_weights_proj.weight": [
+            "layers.{layer_number}.attn.indexer.weights_proj.weight"
+        ],
         "self_attention.core_attention.indexer.linear_wk.weight": ["layers.{layer_number}.attn.indexer.wk.weight"],
         "self_attention.core_attention.indexer.k_norm.weight": ["layers.{layer_number}.attn.indexer.k_norm.weight"],
     }
@@ -84,11 +90,21 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
     def _build_config(self):
         hf = self.hf_config
         hf.n_hash_layers = 0
-        hf.first_k_dense_replace = getattr(hf, "first_k_dense_replace", 0)  # config-access-exempt: HF V4.1 checkpoints may omit the inherited dense-layer count
-        hf.intermediate_size = getattr(hf, "intermediate_size", hf.moe_intermediate_size)  # config-access-exempt: HF V4.1 checkpoints may supply only the MoE intermediate size
-        hf.kv_lora_rank = getattr(hf, "kv_lora_rank", hf.head_dim)  # config-access-exempt: HF V4.1 checkpoints may omit the inherited KV LoRA rank
-        hf.qk_nope_head_dim = getattr(hf, "qk_nope_head_dim", hf.head_dim - hf.qk_rope_head_dim)  # config-access-exempt: HF V4.1 checkpoints may supply only total and rotary head dimensions
-        hf.v_head_dim = getattr(hf, "v_head_dim", hf.head_dim)  # config-access-exempt: HF V4.1 checkpoints may supply only the shared head dimension
+        hf.first_k_dense_replace = getattr(
+            hf, "first_k_dense_replace", 0
+        )  # config-access-exempt: HF V4.1 checkpoints may omit the inherited dense-layer count
+        hf.intermediate_size = getattr(
+            hf, "intermediate_size", hf.moe_intermediate_size
+        )  # config-access-exempt: HF V4.1 checkpoints may supply only the MoE intermediate size
+        hf.kv_lora_rank = getattr(
+            hf, "kv_lora_rank", hf.head_dim
+        )  # config-access-exempt: HF V4.1 checkpoints may omit the inherited KV LoRA rank
+        hf.qk_nope_head_dim = getattr(
+            hf, "qk_nope_head_dim", hf.head_dim - hf.qk_rope_head_dim
+        )  # config-access-exempt: HF V4.1 checkpoints may supply only total and rotary head dimensions
+        hf.v_head_dim = getattr(
+            hf, "v_head_dim", hf.head_dim
+        )  # config-access-exempt: HF V4.1 checkpoints may supply only the shared head dimension
         if hf.rope_scaling is not None and "rope_theta" not in hf.rope_scaling:
             hf.rope_scaling = dict(hf.rope_scaling, rope_theta=hf.rope_theta)
         config = super()._build_config()

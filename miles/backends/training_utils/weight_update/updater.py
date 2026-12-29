@@ -62,7 +62,9 @@ class WeightUpdater:
         self.parallel_state = parallel_state
         self.protocol = get_weight_transfer_protocol(args)
         self.conn_status = ConnStatusManager()
-        assert not is_lora or self.protocol.supports_lora, f"LoRA weight sync is not supported for {args.update_weight_transfer_mode!r} weight transfer."
+        assert (
+            not is_lora or self.protocol.supports_lora
+        ), f"LoRA weight sync is not supported for {args.update_weight_transfer_mode!r} weight transfer."
         self._hf_weight_iterator = iterator_factory(
             args,
             model,
@@ -263,5 +265,7 @@ def _mark_cells_errored_on_any_rank(cell_updaters: Sequence[_RolloutCellUpdater]
     errored_cell_ids = {cell_id for cell_ids in errored_cell_ids_per_rank for cell_id in cell_ids}
     for cell_updater in cell_updaters:
         if cell_updater.cell_id in errored_cell_ids and not cell_updater.is_errored:
-            cell_updater.mark_errored(RuntimeError(f"another trainer rank failed to update cell {cell_updater.cell_id}"))
+            cell_updater.mark_errored(
+                RuntimeError(f"another trainer rank failed to update cell {cell_updater.cell_id}")
+            )
     return errored_cell_ids
