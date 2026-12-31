@@ -1,7 +1,12 @@
+import logging
+
 from transformers import AutoTokenizer
+
+logger = logging.getLogger(__name__)
 
 
 def get_response_lengths(loss_masks: list[list[int]]) -> list[int]:
+    # return the lengths starting from the first occurrence of 1 to the end of each loss mask
     return [len(mask[mask.index(1) :]) if 1 in mask else 0 for mask in loss_masks]
 
 
@@ -37,19 +42,26 @@ class MultiTurnLossMaskGenerator:
         end_interval = len(chat_template_token_ids) - len(raw_token_ids) - idx_2
         gen_token_length = len(
             self.tokenizer.apply_chat_template(
-                test_messages, add_special_tokens=False, tokenize=True, add_generation_prompt=True
+                test_messages, add_special_tokens=False, tokenize=True, return_dict=False, add_generation_prompt=True
             )
         ) - len(chat_template_token_ids)
 
         system_message_length = idx_1 - ((idx_2 - idx_1) - end_interval - len(raw_token_ids))
         return system_message_length, gen_token_length
 
-    def gen_multi_turn_loss_mask_qwen(self, messages: list[dict]) -> tuple[list[int], list[int]]:
+    def gen_multi_turn_loss_mask_qwen(
+        self, messages: list[dict], tools: list[dict] = None
+    ) -> tuple[list[int], list[int]]:
         all_loss_masks = []
         all_token_ids = []
 
         for i, message in enumerate(messages):
-            message_ids = self.tokenizer.apply_chat_template([message], tokenize=True)
+            if i == 0:
+                message_ids = self.tokenizer.apply_chat_template(
+                    [message], tokenize=True, return_dict=False, tools=tools
+                )
+            else:
+                message_ids = self.tokenizer.apply_chat_template([message], tokenize=True, return_dict=False)
 
             if message["role"] != "system" and i > 0:
                 message_ids = message_ids[self.system_message_length :]
@@ -67,16 +79,26 @@ class MultiTurnLossMaskGenerator:
 
         return all_token_ids, all_loss_masks
 
-    def gen_multi_turn_loss_mask_qwen3(self, messages: list[dict]) -> tuple[list[int], list[int]]:
+    def gen_multi_turn_loss_mask_qwen3(
+        self, messages: list[dict], tools: list[dict] = None
+    ) -> tuple[list[int], list[int]]:
         all_loss_masks = []
         all_token_ids = []
 
         prefix_message = {"role": "user", "content": "FOR CALCULATING LOSS MASK ONLY"}
-        prefix_token_ids = self.tokenizer.apply_chat_template([prefix_message], tokenize=True)
+        prefix_token_ids = self.tokenizer.apply_chat_template([prefix_message], tokenize=True, return_dict=False)
 
         for i, message in enumerate(messages):
-            prefixed_message_ids = self.tokenizer.apply_chat_template([prefix_message, message], tokenize=True)
-            message_ids = prefixed_message_ids[len(prefix_token_ids) :]
+            if i == 0:
+                tailed_message_ids = self.tokenizer.apply_chat_template(
+                    [message, prefix_message], tokenize=True, return_dict=False, tools=tools
+                )
+                message_ids = tailed_message_ids[: -len(prefix_token_ids)]
+            else:
+                prefixed_message_ids = self.tokenizer.apply_chat_template(
+                    [prefix_message, message], tokenize=True, return_dict=False
+                )
+                message_ids = prefixed_message_ids[len(prefix_token_ids) :]
 
             if message["role"] != "system" and i > 0:
                 message_ids = message_ids[self.system_message_length :]
@@ -94,32 +116,88 @@ class MultiTurnLossMaskGenerator:
 
         return all_token_ids, all_loss_masks
 
-    def gen_multi_turn_loss_mask_distill_qwen(self, messages: list[dict]) -> tuple[list[int], list[int]]:
-        prompt = self.tokenizer.apply_chat_template(messages[:1], tokenize=False, add_generation_prompt=True)
+    def gen_multi_turn_loss_mask_distill_qwen(
+        self, messages: list[dict], tools: list[dict] = None
+    ) -> tuple[list[int], list[int]]:
+        # Trains only the final plain-text assistant answer, tokenized from its raw content so its
+        # reasoning survives (the DeepSeek template strips `<think>` from rendered assistant turns).
+        # Every earlier message is rendered as untrained prompt context. Trailing turns that cannot
+        # be trained this way (tool/user messages, assistant tool calls, answers with
+        # `step_loss_mask=0`) are trimmed off.
+        last = max(
+            (
+                i
+                for i, m in enumerate(messages)
+                if m["role"] == "assistant" and not m.get("tool_calls") and m.get("step_loss_mask", 1) == 1
+            ),
+            default=None,
+        )
+        if last is None:
+            raise ValueError(
+                "distill_qwen loss mask needs an assistant message without tool_calls and with step_loss_mask=1 to train"
+            )
+        if last != len(messages) - 1:
+            logger.warning(
+                f"distill_qwen loss mask: trimming {len(messages) - 1 - last} trailing message(s) after the last "
+                f"plain assistant answer"
+            )
+            messages = messages[: last + 1]
+
+        prompt = self.tokenizer.apply_chat_template(
+            messages[:-1], tokenize=False, add_generation_prompt=True, tools=tools
+        )
         response = messages[-1]["content"]
+        # The DeepSeek generation prompt already opens the reasoning block; do not repeat the tag.
+        if prompt.endswith("<think>\n") and response.startswith("<think>"):
+            response = response[len("<think>") :].removeprefix("\n")
         prompt_tokens = self.tokenizer(prompt, add_special_tokens=False)["input_ids"]
         response_tokens = self.tokenizer(response, add_special_tokens=False)["input_ids"]
+        if self.tokenizer.eos_token_id is not None:
+            response_tokens.append(self.tokenizer.eos_token_id)
 
-        response_length = len(response_tokens)
         token_ids = prompt_tokens + response_tokens
-        loss_mask = [0] * len(prompt_tokens) + [1] * response_length
-
-        if messages[-1].get("step_loss_mask", 1) != 1:
-            loss_mask = [0] * len(token_ids)
+        loss_mask = [0] * len(prompt_tokens) + [1] * len(response_tokens)
         return token_ids, loss_mask
 
-    def get_loss_mask(self, messages: list[dict]) -> list[int]:
+    def get_loss_mask(self, messages: list[dict], tools: list[dict] = None) -> tuple[list[int], list[int]]:
         if self.tokenizer_type == "qwen":
             if "<｜Assistant｜>" in self.tokenizer.get_added_vocab():
-                return self.gen_multi_turn_loss_mask_distill_qwen(messages)
+                return self.gen_multi_turn_loss_mask_distill_qwen(messages, tools)
 
-            return self.gen_multi_turn_loss_mask_qwen(messages)
+            return self.gen_multi_turn_loss_mask_qwen(messages, tools)
         elif self.tokenizer_type == "qwen3":
-            return self.gen_multi_turn_loss_mask_qwen3(messages)
+            return self.gen_multi_turn_loss_mask_qwen3(messages, tools)
         elif self.tokenizer_type == "distill_qwen":
-            return self.gen_multi_turn_loss_mask_distill_qwen(messages)
+            return self.gen_multi_turn_loss_mask_distill_qwen(messages, tools)
         else:
             raise ValueError(f"Unsupported tokenizer type: {self.tokenizer_type}")
+
+    def get_loss_mask_with_multimodal_alignment(
+        self, messages: list[dict], input_ids: list[int], tools: list[dict] = None
+    ) -> tuple[list[int], list[int]]:
+        text = []
+        for msg in messages:
+            if isinstance(msg.get("content"), list):
+                text_parts = []
+                for item in msg["content"]:
+                    if isinstance(item, dict) and item.get("type") == "text":
+                        text_parts.append(item.get("text", ""))
+                    elif isinstance(item, str):
+                        text_parts.append(item)
+                text.append({"role": msg["role"], "content": " ".join(text_parts)})
+            else:
+                text.append(msg)
+
+        _, loss_mask_text = self.get_loss_mask(text, tools=tools)
+
+        diff = len(input_ids) - len(loss_mask_text)
+        assert diff >= 0, (
+            f"input_ids (length={len(input_ids)}) is shorter than text loss_mask (length={len(loss_mask_text)}) "
+            f"Please check if processor and tokenizer tokenization are consistent."
+        )
+        loss_mask = [0] * diff + loss_mask_text
+
+        return input_ids, loss_mask
 
     def get_text_from_loss_mask(self, token_ids: list[int], loss_masks: list[int]) -> list[str]:
         selected_texts = []

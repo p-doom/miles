@@ -1,8 +1,7 @@
 import logging
 
-from transformers import AutoTokenizer
-
 from miles.utils.mask_utils import MultiTurnLossMaskGenerator
+from miles.utils.processing_utils import load_processor, load_tokenizer
 
 __all__ = ["generate_rollout"]
 
@@ -10,6 +9,7 @@ logger = logging.getLogger(__name__)
 
 
 TOKENIZER = None
+PROCESSOR = None
 MASK_GENERATOR = None
 SAMPLE_PRINTED = False
 
@@ -29,9 +29,14 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
     assert not evaluation
     assert args.rollout_global_dataset
 
-    global TOKENIZER, MASK_GENERATOR, SAMPLE_PRINTED
+    global TOKENIZER, PROCESSOR, MASK_GENERATOR, SAMPLE_PRINTED
     if TOKENIZER is None:
-        TOKENIZER = AutoTokenizer.from_pretrained(args.hf_checkpoint, trust_remote_code=True)
+        TOKENIZER = load_tokenizer(
+            args.hf_checkpoint, chat_template_path=args.chat_template_path, trust_remote_code=True
+        )
+
+    if PROCESSOR is None:
+        PROCESSOR = load_processor(args.hf_checkpoint, trust_remote_code=True)
 
     if MASK_GENERATOR is None:
         MASK_GENERATOR = MultiTurnLossMaskGenerator(TOKENIZER, tokenizer_type=args.loss_mask_type)
@@ -41,13 +46,21 @@ def generate_rollout(args, rollout_id, data_buffer, evaluation=False):
     for i, sample in enumerate(samples):
         (sample,) = sample
         messages = sample.prompt
-        token_ids, loss_mask = MASK_GENERATOR.get_loss_mask(messages)
+        tools = sample.metadata.get("tools", None)
+
+        token_ids, loss_mask = MASK_GENERATOR.get_loss_mask(messages, tools=tools)
+
         response_length = MASK_GENERATOR.get_response_lengths([loss_mask])[0]
+        if response_length == 0:
+            # Nothing in this sample is trained (e.g. every turn has step_loss_mask=0). Keep its last
+            # token as a zero-weight response so the sample stays well-formed; `loss_mask[-0:]` would
+            # keep the whole mask and fail the loss-mask length check.
+            response_length = 1
 
         sample.tokens = token_ids
         sample.response_length = response_length
         sample.reward = 0
-        sample.loss_mask = loss_mask[-response_length:]
+        sample.loss_mask = loss_mask[len(loss_mask) - response_length :]
 
         if i == 0 and not SAMPLE_PRINTED:
             logger.info(

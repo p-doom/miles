@@ -1,63 +1,48 @@
-import sglang
-from packaging.version import parse
+import argparse
+
 from sglang.srt.server_args import ServerArgs
-from miles.utils.http_utils import _wrap_ipv6
+
+from miles.platforms import current_platform
+from miles.utils.args.utils import config_values
+from miles.utils.http_utils import wrap_ipv6
+from miles.utils.output_store.config import SGLANG_OUTPUT_STORE_FIELDS
 
 
-# TODO: use all sglang router arguments with `--sglang-router` prefix
-def add_sglang_router_arguments(parser):
+_SKIPPED_SERVER_ARGS = [
+    "model_path",
+    "config",
+    "trust_remote_code",
+    "random_seed",
+    # memory
+    "enable_memory_saver",
+    # distributed
+    # tp_size stays exposed: scripts pass --sglang-tp-size, but the value is
+    # overridden from --rollout-num-gpus-per-engine in validate_args below.
+    "port",
+    "nnodes",
+    "node_rank",
+    "dist_init_addr",
+    "gpu_id_step",
+    "base_gpu_id",
+    "nccl_port",
+    "gated_launch_port",
+    "skip_server_warmup",
+    "enable_return_routed_experts",
+    "enable_return_indexer_topk",
+    *SGLANG_OUTPUT_STORE_FIELDS,
+    "enable_routed_experts_forcing",
+]
+
+# tp_size comes from --eval-num-gpus-per-engine, which also places the engines.
+_EVAL_SKIPPED_SERVER_ARGS = _SKIPPED_SERVER_ARGS + ["tp_size"]
+
+
+def _add_prefixed_server_args(parser, *, flag_prefix: str, dest_prefix: str, skipped_args: list[str], inherit: bool):
+    """Register ``ServerArgs.add_cli_args`` as ``--{flag_prefix}-*`` -> ``args.{dest_prefix}*``.
+
+    ``inherit=True`` defaults to SUPPRESS, so an unset flag leaves no attribute to inherit over.
     """
-    Add arguments to the parser for the SGLang router.
-    """
-    parser.add_argument(
-        "--sglang-router-ip",
-        type=str,
-        default=None,
-        help="IP address of the SGLang router",
-    )
-    parser.add_argument(
-        "--sglang-router-port",
-        type=int,
-        default=None,
-        help="Port of the SGLang router",
-    )
-    parser.add_argument(
-        "--sglang-router-request-timeout-secs",
-        type=int,
-        default=14400,
-        help="Timeout for requests to the SGLang router in seconds",
-    )
-    return parser
-
-
-def add_sglang_arguments(parser):
-    """
-    Add arguments to the parser for the SGLang server.
-    """
-    parser = add_sglang_router_arguments(parser)
-    parser.add_argument("--sglang-server-concurrency", type=int, default=512)
-
     old_add_argument = parser.add_argument
-
-    skipped_args = [
-        "model_path",
-        "dtype",
-        "trust_remote_code",
-        "random_seed",
-        # memory
-        "enable_memory_saver",
-        # distributed
-        "tp_size",
-        "port",
-        "nnodes",
-        "node_rank",
-        "dist_init_addr",
-        "gpu_id_step",
-        "base_gpu_id",
-        "nccl_port",
-        "skip_server_warmup",
-        "enable_return_routed_experts",
-    ]
 
     def new_add_argument_wrapper(*name_or_flags, **kwargs):
         """
@@ -84,7 +69,7 @@ def add_sglang_arguments(parser):
         for item_flag in name_or_flags:
             if isinstance(item_flag, str) and item_flag.startswith("-"):
                 original_flag_stem = item_flag.lstrip("-")  # "foo-bar" from "--foo-bar", or "f" from "-f"
-                prefixed_item = f"--sglang-{original_flag_stem}"
+                prefixed_item = f"--{flag_prefix}-{original_flag_stem}"
                 new_name_or_flags_list.append(prefixed_item)
             else:
                 # Positional arguments or non-string items
@@ -98,33 +83,109 @@ def add_sglang_arguments(parser):
         # This ensures the attribute on the args namespace becomes, e.g., args.sglang_dest_name.
         if "dest" in final_kwargs and isinstance(final_kwargs["dest"], str):
             original_dest = final_kwargs["dest"]
-            # Avoid double prefixing if dest somehow already starts with sglang_
-            if not original_dest.startswith("sglang_"):
-                final_kwargs["dest"] = f"sglang_{original_dest}"
-        # If 'dest' is not explicitly provided (or is None/not a string),
-        # argparse will derive 'dest' from the (now prefixed) flag names.
-        # E.g., if the first flag is "--sglang-foo-bar", argparse sets dest to "sglang_foo_bar".
+            # Avoid double prefixing if dest somehow already starts with the prefix
+            if not original_dest.startswith(dest_prefix):
+                final_kwargs["dest"] = f"{dest_prefix}{original_dest}"
+        elif "dest" not in final_kwargs:
+            # argparse derives dest from the first alias, so store parallel sizes under SGLang's short field names.
+            for item_flag in name_or_flags:
+                if not isinstance(item_flag, str) or not item_flag.startswith("--"):
+                    continue
+                canonical_dest = item_flag[2:].replace("-", "_")
+                if canonical_dest in ("tp_size", "dp_size", "pp_size", "ep_size"):
+                    final_kwargs["dest"] = f"{dest_prefix}{canonical_dest}"
+                    break
+
+        action = final_kwargs.get("action")
+        # SGLang's DeprecatedChoiceToFlagAction (matched by name: sglang-miles lacks it) sets the dests named in
+        # `flags` and passes its own default=SUPPRESS, so prefix those dests and flags and add no default.
+        is_deprecated_choice_map = isinstance(action, type) and action.__name__ == "DeprecatedChoiceToFlagAction"
+        if is_deprecated_choice_map:
+            final_kwargs["flags"] = {
+                choice: (f"{dest_prefix}{target_dest}", f"--{flag_prefix}-{new_flag.lstrip('-')}")
+                for choice, (target_dest, new_flag) in final_kwargs["flags"].items()
+            }
+
+        if inherit and not is_deprecated_choice_map:
+            final_kwargs["default"] = argparse.SUPPRESS
+            if action in ("store_true", "store_false"):
+                # store_true can only turn a field on; an override must also turn one off.
+                final_kwargs["action"] = argparse.BooleanOptionalAction
+                final_kwargs.pop("const", None)
+                final_kwargs.pop("nargs", None)
 
         old_add_argument(*new_name_or_flags_list, **final_kwargs)
 
     parser.add_argument = new_add_argument_wrapper
     ServerArgs.add_cli_args(parser)
-    parser.add_argument = old_add_argument
+    del parser.add_argument
 
+
+def collect_eval_sglang_overrides(args) -> dict:
+    """``ServerArgs`` fields set via ``--eval-sglang-*``; absent means inherit ``--sglang-*``."""
+    return {
+        key.removeprefix("eval_sglang_"): value
+        for key, value in config_values(args).items()
+        if key.startswith("eval_sglang_")
+    }
+
+
+def sglang_attention_dp_enabled(*, attn_dp_size: int) -> bool:
+    return attn_dp_size > 1
+
+
+def sglang_num_dp_ranks(*, dp_size: int, attn_dp_size: int) -> int:
+    """Schedulers per engine, one per data-parallel rank: SGLang's ``num_dp_ranks``."""
+    return dp_size * attn_dp_size
+
+
+def add_sglang_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    from miles.backends.sglang_utils.sglang_config import SglangConfig
+
+    SglangConfig.add_arguments(parser)
     return parser
 
 
 def validate_args(args):
-    if parse(sglang.__version__) == parse("0.4.10") and getattr(args, "sglang_enable_ep_moe", False):
-        args.sglang_expert_parallel_size = args.rollout_num_gpus_per_engine
+    args.sglang_tp_size = args.rollout_num_gpus_per_engine // args.sglang_pp_size
 
-    args.sglang_tp_size = args.rollout_num_gpus_per_engine
-    args.sglang_dp_size = args.sglang_data_parallel_size
-    args.sglang_pp_size = args.sglang_pipeline_parallel_size
-    args.sglang_ep_size = args.sglang_expert_parallel_size
+    # "auto" given explicitly counts as unset: on TPU it would mean fp8, which needs an explicit fp8_e4m3
+    if args.sglang_kv_cache_dtype == "auto" and current_platform.rollout_kv_cache_dtype is not None:
+        args.sglang_kv_cache_dtype = current_platform.rollout_kv_cache_dtype
 
-    if args.sglang_dp_size > 1:
-        assert args.sglang_enable_dp_attention
+    if args.loss_type == "score_centering":
+        # Score centering forces the base LM-head setting on, overriding the parsed
+        # value to avoid lower-precision logits rounding before rollout probabilities.
+        # This trades serving compute/memory for precision; per-engine overrides still win.
+        args.sglang_enable_fp32_lm_head = True
 
-    if getattr(args, "sglang_router_ip", None):
-        args.sglang_router_ip = _wrap_ipv6(args.sglang_router_ip)
+    if args.true_on_policy_mode:
+        # True on-policy mode overrides the parsed setting to keep inference deterministic.
+        args.sglang_enable_deterministic_inference = True
+
+    if args.recompute_logprobs_via_prefill:
+        # Prefill logprob recomputation overrides both parsed settings for deterministic scoring.
+        args.sglang_enable_prefill_only_deterministic_inference = True
+        args.sglang_enable_deterministic_inference = True
+
+    # SGLang runs dp_size replicas of tp_size * pp_size GPUs each, but an engine holds only
+    # --rollout-num-gpus-per-engine GPUs.
+    assert args.sglang_dp_size == 1, (
+        f"--sglang-dp-size {args.sglang_dp_size} asks SGLang for data-parallel replicas inside one engine, "
+        "which miles does not launch; use --sglang-attn-dp-size for attention DP"
+    )
+
+    # An explicit engine load-balancing policy must receive requests without a router-selected DP rank.
+    if (
+        sglang_attention_dp_enabled(attn_dp_size=args.sglang_attn_dp_size)
+        and args.sglang_load_balance_method == "auto"
+    ):
+        args.router_dp_aware = True
+
+    if args.sglang_router_policy is None and args.use_session_server:
+        args.sglang_router_policy = "manual"
+        if args.router_assignment_mode == "random":
+            args.router_assignment_mode = "min_load"
+
+    if args.sglang_router_ip:
+        args.sglang_router_ip = wrap_ipv6(args.sglang_router_ip)

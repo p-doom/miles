@@ -1,15 +1,16 @@
-import torch
+from typing_extensions import deprecated
 
-from miles.rollout.filter_hub.base_types import DynamicFilterOutput
+from miles.rollout.filter_hub.common_filters import apply_aborted_filter, apply_reward_nonzero_std_filter
 from miles.utils.types import Sample
 
-__all__ = ["check_reward_nonzero_std"]
+__all__ = ["check_reward_nonzero_std", "check_no_aborted"]
 
 
-def check_reward_nonzero_std(args, samples: list[Sample], **kwargs):
-    rewards = [sample.get_reward_value(args) for sample in samples]
-    keep = torch.tensor(rewards, dtype=torch.float).std() > 0.0
-    return DynamicFilterOutput(
-        keep=keep,
-        reason=None if keep else f"zero_std_{round(rewards[0], 1)}",
-    )
+@deprecated("Use miles.rollout.filter_hub.common_filters.apply_reward_nonzero_std_filter", category=None)
+def check_reward_nonzero_std(args, samples: list[Sample | list[Sample]], **kwargs):
+    return apply_reward_nonzero_std_filter(args, samples, **kwargs)
+
+
+@deprecated("Use miles.rollout.filter_hub.common_filters.apply_aborted_filter", category=None)
+def check_no_aborted(args, samples: list[Sample | list[Sample]], **kwargs):
+    return apply_aborted_filter(args, samples, **kwargs)

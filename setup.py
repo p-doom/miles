@@ -1,31 +1,9 @@
-import sys
-import platform
-
 from setuptools import find_packages, setup
-from wheel.bdist_wheel import bdist_wheel as _bdist_wheel
 
 
 def _fetch_requirements(path):
     with open(path) as fd:
         return [r.strip() for r in fd.readlines() if r.strip() and not r.startswith("#")]
-
-
-# Custom wheel class to modify the wheel name
-class bdist_wheel(_bdist_wheel):
-    def finalize_options(self):
-        _bdist_wheel.finalize_options(self)
-        self.root_is_pure = False
-
-    def get_tag(self):
-        python_version = f"cp{sys.version_info.major}{sys.version_info.minor}"
-        abi_tag = f"{python_version}"
-
-        if platform.system() == "Linux":
-            platform_tag = "manylinux1_x86_64"
-        else:
-            platform_tag = platform.system().lower()
-
-        return python_version, abi_tag, platform_tag
 
 
 # Setup configuration
@@ -35,20 +13,51 @@ setup(
     version="0.2.1",
     packages=find_packages(include=["miles*", "miles_plugins*"]),
     include_package_data=True,
+    package_data={
+        "miles.utils.chat_template_utils.templates": ["*.jinja"],
+    },
     install_requires=_fetch_requirements("requirements.txt"),
     extras_require={
         "fsdp": [
             "torch>=2.0",
-        ]
+        ],
+        # torchtitan 0.4.0 targets torch 2.15 but does not declare torch; miles backports what it needs onto 2.14
+        "torchtitan": [
+            "torch>=2.14",
+            "torchtitan==0.4.0",
+        ],
+        "mlflow": [
+            "mlflow>=2.0",
+        ],
+        # the checkpoint service's S3 and GCS stores, imported only with --save-upload-uri or an s3:// / gs:// --load;
+        # awscrt computes S3's CRC64NVME full-object checksums (boto3 1.36+)
+        "checkpoint-upload": [
+            "boto3[crt]>=1.36",
+            "google-cloud-storage>=2.7",
+        ],
+        # the openenv e2b sandbox backend, imported only when that backend is
+        # selected. 2.12 is the first release that sends the template name in
+        # the `name` field, which self-hosted AgentENV reads; older ones send
+        # the deprecated `alias` and every Template.build fails with 400
+        "e2b": [
+            "e2b>=2.12",
+        ],
+        "modal": [
+            "modal>=1.5.5",
+        ],
+        # the openenv novita sandbox backend, imported only when that backend is
+        # selected; 2.0.7 is the release the recipe was written against
+        "novita": [
+            "novita-sandbox>=2.0.7",
+        ],
     },
-    python_requires=">=3.10",
+    # sglang needs 3.11; nvidia-resiliency-ext 0.6 has no 3.13 wheel
+    python_requires=">=3.11",
     classifiers=[
-        "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
         "Environment :: GPU :: NVIDIA CUDA",
         "Topic :: Scientific/Engineering :: Artificial Intelligence",
         "Topic :: System :: Distributed Computing",
     ],
-    cmdclass={"bdist_wheel": bdist_wheel},
 )

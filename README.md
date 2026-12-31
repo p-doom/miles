@@ -1,212 +1,160 @@
-<div align="center" id="sglangtop">
-<img src="https://raw.githubusercontent.com/radixark/miles/main/imgs/miles_logo.png" alt="logo" width="400" margin="10px"></img>
+<div align="center">
 
+<img src="https://raw.githubusercontent.com/radixark/miles/main/docs/assets/images/brand/miles_logo.png" alt="Miles Logo" width="340">
+
+### **Enterprise-Grade Reinforcement Learning for Large-Scale Model Post-Training**
+
+[![Website](https://img.shields.io/badge/website-miles.radixark.com-d55816)](https://miles.radixark.com/)
 [![GitHub Repo](https://img.shields.io/badge/github-radixark%2Fmiles-black?logo=github)](https://github.com/radixark/miles)
+[![Docs](https://img.shields.io/badge/docs-miles.radixark.com%2Fdocs-d55816)](https://miles.radixark.com/docs)
+[![License](https://img.shields.io/github/license/radixark/miles)](LICENSE)
+[![Slack](https://img.shields.io/badge/slack-%23miles--rl-brightgreen.svg)](https://slack.sglang.ai)
 
+| [**Website**](https://miles.radixark.com/) | [**Documentation**](https://miles.radixark.com/docs) | [**Quick Start**](https://miles.radixark.com/docs/getting-started/quick-start) | [**Supported Models**](https://miles.radixark.com/docs/models) | [**Miles Diffusion**](https://github.com/radixark/miles_diffusion) | [**Blog**](https://www.lmsys.org/blog?filter=miles) | [**Slack**](https://slack.sglang.ai) (`#miles-rl`) |
 
 </div>
 
-
-> A journey of a thousand miles is made one small step at a time.
-
-**Miles** is an enterprise-facing reinforcement learning framework for **large-scale MoE post-training and production workloads**, forked from and co-evolving with **[slime](https://github.com/THUDM/slime)**.
-
-Miles keeps slime’s lightweight, modular design, but focuses on:
-
-- New hardware support (e.g., GB300 and beyond)  
-- Stable, controllable RL for large MoE models  
-- Production-grade features  
-
+--------------------------------------------------------------------------------
 
 ## News
 
-- [2025/12] Support FSDP2 as A Training Backend for Miles ([blog](https://lmsys.org/blog/2025-12-03-miles-fsdp/)).
-- [2025/11] Unified FP8: Moving Beyond Mixed Precision for Stable and Accelerated MoE RL ([blog](https://lmsys.org/blog/2025-11-25-fp8-rl/)).
-- [2025/11] Power Up Speculative Decoding In Reinforcement Learning ([blog](https://github.com/zhaochenyang20/Awesome-ML-SYS-Tutorial/blob/main/rlhf/slime/spec/readme-en.md)).
-- [2025/11] Introduce Miles - born after slime towards enterprise RL training ([blog](https://lmsys.org/blog/2025-11-19-miles/)).
+- [2026/09] 🔥 SGLang and Miles add day-0 support for DeepSeek-V4.1 ([blog](https://www.lmsys.org/blog/2026-09-10-deepseek-v41)).
+- [2026/09] 🔥 Miles v0.1 technical report is out: [Miles v0.1: Production-Level Post-Training](https://arxiv.org/abs/2609.08368).
+- [2026/09] Post-training with Miles to understand and generate the multimodal world ([blog](https://miles.radixark.com/blogs/post-training-with-miles-to-understand-and-generate-the-multimodal-world)).
+- [2026/08] 🔥 Miles v0.1 is released! Read the blog posts: [Announcing Miles v0.1](https://www.radixark.com/blog/announcing-miles-v0-1) and [Miles v0.1: Production-level Post-training](https://www.lmsys.org/blog/2026-08-18-miles-v0-1).
+- [2026/08] SGLang and Miles add day-0 support for Qwen3.8 ([blog](https://www.lmsys.org/blog/2026-08-12-qwen3-8-day0-support)).
+- [2026/07] Towards Blackwell-Native 8-bit and 4-bit RL: End-to-End MXFP8 and NVFP4 RL in Miles ([blog](https://www.lmsys.org/blog/2026-07-29-mxfp8-nvfp4-rl)).
+- [2026/07] 🔥 SGLang and Miles add day-0 support for Kimi K3 ([blog](https://www.lmsys.org/blog/2026-07-27-kimi-k3-day0-support)).
+- [2026/07] On-policy distillation lands in Miles ([blog](https://www.lmsys.org/blog/2026-07-18-opd-support-in-miles)).
+- [2026/07] 🔥 SGLang and Miles add day-0 support for Inkling, a frontier multimodal model ([blog](https://www.lmsys.org/blog/2026-07-15-inkling-day0-support)).
+- [2026/07] DeepSeek-V4 Flash RL training comes to AMD Instinct MI355X with Miles ([blog](https://www.lmsys.org/blog/2026-07-10-rocm-miles-dsv4)).
+- [2026/06] Miles: a PyTorch-native stack for large-scale LLM RL post-training ([PyTorch blog](https://pytorch.org/blog/miles-a-pytorch-native-stack-for-large-scale-llm-rl-post-training/)).
+- [2026/06] SGLang and Miles add day-0 support for NVIDIA Nemotron 3 Ultra ([blog](https://www.lmsys.org/blog/2026-06-04-nvidia-run-nemotron-3-ultra)).
+- [2026/05] No token left behind: token-in-token-out in Miles ([blog](https://www.lmsys.org/blog/2026-05-13-no-token-left-behind)).
+- [2026/04] Updating 1 T parameters in seconds: P2P weight transfer in large-scale distributed RL ([blog](https://www.lmsys.org/blog/2026-04-29-p2p-update)).
+- [2026/04] 🔥 DeepSeek-V4 on day 0: from fast inference to verified RL with SGLang and Miles ([blog](https://www.lmsys.org/blog/2026-04-25-deepseek-v4)).
 
+## About
 
----
+Miles is a high-performance, enterprise-ready reinforcement learning framework for
+**large-scale model post-training**. It pairs [SGLang](https://github.com/sgl-project/sglang)
+for high-throughput rollout with [Megatron-LM](https://github.com/NVIDIA/Megatron-LM) for
+scalable training, and ships the precision, stability, and observability features an RL run
+needs at trillion-parameter scale. FSDP2 and [torchtitan](https://github.com/pytorch/torchtitan)
+backends are also supported. See
+[Training Backends](https://miles.radixark.com/docs/user-guide/training-backend).
 
-## Table of Contents
-- [Quick Start](#quick-start)
-- [Arguments Walkthrough](#arguments-walkthrough)
-- [Developer Guide](#developer-guide)
-- [Recent Updates](#recent-updates)
-- [Roadmap](#roadmap)
-- [Architecture Overview](#architecture-overview)
-- [FAQ & Acknowledgements](#faq--acknowledgements)
+> *"A journey of a thousand miles begins with a single rollout."*
 
----
+### Performance
 
-## Quick Start
+- **Fully async RL.** Rollout and training workers are decoupled, with configurable on- and
+  off-policy schedules, a pipeline tuned for fewer bubbles, and customizable async rollout
+  and eval modes. See [Fully Async RL](https://miles.radixark.com/docs/user-guide/fully-async).
+- **Fast agentic rollout.** Generation runs on [SGLang](https://github.com/sgl-project/sglang)
+  behind a router that spreads requests across engines, preserves per-request metadata, and
+  health-checks the fleet. Tuned for multi-turn agentic workloads.
+- **Fast weight updates.** New weights reach the engines in-loop in seconds, even on a
+  trillion-parameter model such as Kimi-K2.6, with
+  [P2P RDMA](https://miles.radixark.com/docs/advanced/p2p-weight-transfer) as the fast path
+  for disaggregated setups.
+- **Low-precision training.** [MXFP8 and NVFP4](https://miles.radixark.com/docs/advanced/low-precision)
+  training with a numerically stable RL recipe that reduces precision-induced divergence.
+  FP8, [INT4 QAT](https://miles.radixark.com/docs/advanced/int4-qat), BF16, and FP16 are also
+  supported.
+- **LoRA and multi-LoRA.** [Low-rank adapters](https://miles.radixark.com/docs/advanced/lora)
+  train frontier-scale models on a fraction of the GPUs, and the same adapters load straight
+  into SGLang for rollout.
 
-> **Note:** Miles is under active development. Commands and examples may evolve; please check the repo for the latest instructions.
+### Correctness and resilience
 
-For a comprehensive quick start guide covering environment setup, data preparation, training startup, and key code analysis, please refer to:
-- [Quick Start Guide](./docs/en/get_started/quick_start.md)
+- **Token-in-token-out (TITO).** Supported for
+  [every model and every black-box harness](https://miles.radixark.com/docs/user-guide/agentic-rollout),
+  with no detokenize/retokenize round-trip between rollout and training.
+- **Rollout Routing Replay (R3).** Expert routing recorded during rollout is
+  [replayed in the trainer's forward pass](https://miles.radixark.com/docs/advanced/miles-router),
+  removing the MoE routing mismatch that destabilizes large runs, with compute and
+  communication overlapped to keep the cost down.
+- **Fault tolerance.** When an SGLang engine dies, Miles
+  [recovers it and resumes the run in place](https://miles.radixark.com/docs/advanced/fault-tolerance):
+  no restart, no pause.
 
-We also provide examples for some use cases not covered in the quick start guide; please check [examples](examples/).
+### What Miles runs
 
----
+- **Day-0 model support.** DeepSeek-V4.1, DeepSeek-V4, Kimi-K3, Qwen3.8, GLM-5.3, GLM-5.2,
+  MiMo-V2.6-Flash, Inkling, and Nemotron landed on release day. Beyond day 0, nearly every
+  frontier model runs on Miles, including Kimi-K2.6 and Qwen3.5. See
+  [Models](https://miles.radixark.com/docs/models).
+- **Extensive hardware support.** NVIDIA GB300, GB200, B300, B200, H200, H100, and A100, and
+  AMD MI355X, MI350X, MI325X, and MI300X. See
+  [Installation](https://miles.radixark.com/docs/getting-started/installation#hardware-requirements)
+  for per-GPU status and [AMD ROCm](https://miles.radixark.com/docs/hardware-platforms/amd-gpus) for
+  the ROCm images.
+- **Wide recipe support.** GRPO, GSPO, PPO, and REINFORCE++ for RL, plus
+  [score centering](https://miles.radixark.com/docs/examples/infra-features/score-centering), SFT, and
+  [on-policy distillation](https://miles.radixark.com/docs/advanced/on-policy-distillation).
+- **Ray or Kubernetes.** The same launch script runs on Ray, or installs as a Helm release so
+  Kubernetes schedules every worker of the run. See
+  [Ray and Kubernetes Backend](https://miles.radixark.com/docs/advanced/cluster-backend).
+- **Agentic environments.** Train coding and computer-use agents through connectors for
+  Harbor, HUD, NeMo Gym, OpenEnv, Verifiers, and more, each plugging into the rollout
+  layer that fits it, with task sandboxes on AgentENV, Daytona, E2B, or Modal. See
+  [Agentic Environments](https://miles.radixark.com/docs/user-guide/environments).
+- **Diffusion models.** Flow-GRPO, DiffusionNFT and SFT on an sglang-diffusion rollout
+  engine and an FSDP2 trainer, in
+  [Miles-diffusion](https://github.com/radixark/miles_diffusion).
 
-## Arguments Walkthrough
+## Getting Started
 
-Arguments in Miles follow the same three-layer pattern as slime:
+- [Install Miles](https://miles.radixark.com/docs/getting-started/installation)
+- [Quick Start](https://miles.radixark.com/docs/getting-started/quick-start)
+- [Supported Models](https://miles.radixark.com/docs/models)
+- [Core Concepts](https://miles.radixark.com/docs/user-guide/concepts)
+- [Launch Script Walkthrough](https://miles.radixark.com/docs/user-guide/launch-script)
+- [Training Backends](https://miles.radixark.com/docs/user-guide/training-backend)
+- [Contribution Guide](https://miles.radixark.com/docs/developer/contributor-guide)
 
-1. **Megatron arguments**: Megatron arguments are exposed unchanged, e.g. `--tensor-model-parallel-size 2`.
+## Acknowledgment
 
-2. **SGLang arguments**: All SGLang arguments are exposed with a prefix `--sglang-`, e.g. `--mem-fraction-static` → `--sglang-mem-fraction-static`.
+Miles was forked from [slime](https://github.com/THUDM/slime), and integrates
+[SGLang](https://github.com/sgl-project/sglang),
+[Megatron-LM](https://github.com/NVIDIA/Megatron-LM), and
+[torch_memory_saver](https://github.com/fzyzcjy/torch_memory_saver).
 
-3. **Miles-specific arguments*: Please refer to [`miles/utils/arguments.py`](miles/utils/arguments.py)  for a full list
+Miles is shaped by the teams that build on it and support its development,
+from hardware and cloud to model labs, agent infrastructure, and academia:
 
-For more detailed usage, please refer to the documentation and example configs in the repo as they become available.
- 
+<div align="center">
 
+<img src="https://raw.githubusercontent.com/radixark/miles/main/docs/assets/images/acknowledgment.png" alt="Organizations building on, contributing to, and collaborating with Miles" width="900">
 
-## Recent Updates
+</div>
 
-Miles starts from slime’s proven backbone and adds a series of upgrades for production environments. The recent PRs and changes have also been synced to slime side.
+## Citation
 
-### ✅ True On-Policy
+If Miles is useful in your research or your product, please cite:
 
-Miles extends slime’s deterministic training and supports **infrastructure-level true on-policy support** for SGLang + FSDP:
+Technical report:
 
-- Keeps the mismatch between **training** and **inference** effectively at **zero**  
-- Aligns numerical behavior end-to-end between training and deployment  
-- Uses:
-  - FlashAttention-3  
-  - DeepGEMM  
-  - Batch-invariant kernels from Thinking Machines Lab  
-  - `torch.compile` and careful alignment of numeric operations  
-
-This makes Miles suitable for **high-stakes experiments** where repeatability, auditability, and production debugging matter.
-
-### 🧮 Memory Robustness & Efficiency
-
-To fully utilize precious GPU memory **without** constant OOM failures, Miles includes:
-
-- Graceful handling of benign OOMs via error propagation  
-- Memory margins to avoid NCCL-related OOM issues  
-- Fixes for FSDP excessive memory usage  
-- Support for move-based and partial offloading  
-- Host peak memory savings for smoother multi-node training  
-
-The goal is to let large MoE jobs run **closer to the hardware limit** while staying stable.
-
-### ⚡ Speculative Training
-
-Miles adds **speculative training** support tailored for RL:
-
-- Performs **online SFT on the draft model during RL**, instead of freezing it  
-- Avoids draft policy drift away from the target model  
-- Achieves **25%+ rollout speedup** vs. frozen MTP, especially in later training stages  
-- Includes:
-  - MTP with sequence packing + CP  
-  - Proper loss masking and edge-case handling  
-  - LM head / embedding gradient isolation  
-  - Weight sync flows between Megatron and SGLang  
-
-### 🧱 Hardware & Examples
-
-Miles actively tracks new hardware and provides usable examples:
-
-- GB300 training support, with more recipes coming  
-- A **formal mathematics (Lean)** example with SFT / RL scripts, showcasing Miles in a verifiable environment setting  
-
-### 🛠 Miscellaneous Improvements
-
-Additional engineering improvements include:
-
-- Enhanced FSDP training backend  
-- Option to deploy the **rollout subsystem independently** outside the main framework  
-- Better debugging & profiling: more metrics, post-hoc analyzers, and profiler integration  
-- Gradual refactoring for clarity and maintainability  
-
----
-
-## Roadmap
-
-We are actively evolving Miles toward a **production-ready RL engine** for large-scale MoE and multimodal workloads. Current roadmap items include:
-
-- **Large-scale MoE RL recipes** on new hardware (e.g., GB300 and successors)  
-- **Multimodal training** support  
-- **Rollout accelerations**  
-  - Compatibility with SGLang spec v2 for improved performance  
-  - More advanced speculative training schemes (e.g., EAGLE3-style, multi-spec layers)  
-- **Elasticity & fault tolerance**  
-  - More robust handling of GPU / node failures in long-running jobs  
-- **Resource scheduling for async training**  
-  - Balancing training and serving in large-scale asynchronous RL systems  
-
-We’ll continue to iterate based on feedback from users across research labs, startups, and enterprise teams.
-
----
-
-## Architecture Overview
-
-Miles inherits slime’s core architecture as below.
-
-
-![arch](./imgs/arch.png)
-
-
-**Module overview:**
-
-- **training (Megatron)**  
-  Main training loop. Reads data from the Data Buffer and synchronizes parameters to the rollout subsystem after updates.
-
-- **rollout (SGLang + router)**  
-  Generates new samples, including rewards / verifier outputs, and writes them back to the Data Buffer.
-
-- **data buffer**  
-  Manages prompt initialization, custom data sources, and rollout generation strategies. Serves as the bridge between training and rollout.
-
-This decoupled design lets you:
-
-- Swap in different algorithms / reward functions without touching rollout code  
-- Customize rollout engines independently from training  
-- Scale rollouts and training differently depending on hardware and deployment constraints  
-
----
-
-
-## Developer Guide
-
-* **Contributions welcome!**
-  We’re especially interested in:
-
-  * New hardware backends & tuning
-  * MoE RL recipes
-  * Stability / determinism improvements
-  * Multimodal & speculative training use cases
-
-* We recommend using [pre-commit](https://pre-commit.com/) to keep style consistent:
-
-```bash
-apt install pre-commit -y
-pre-commit install
-
-# run pre-commit to ensure code style consistency
-pre-commit run --all-files --show-diff-on-failure --color=always
+```bibtex
+@misc{radixark2026milesv01productionlevelposttraining,
+  title         = {Miles v0.1: Production-Level Post-Training},
+  author        = {RadixArk},
+  year          = {2026},
+  eprint        = {2609.08368},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.LG},
+  url           = {https://arxiv.org/abs/2609.08368}
+}
 ```
 
-* For debugging tips, performance tuning, and internal architecture notes, see the `docs/` and `developer_guide/` folders (coming soon).
+Repository:
 
----
-
-## FAQ & Acknowledgements
-
-* For FAQs, please see `docs/en/get_started/qa.md` (to be added as the project matures).
-* **Huge thanks** to the **slime** authors and community — Miles would not exist without slime’s design and ecosystem.
-* We also acknowledge and rely on the broader LLM infra ecosystem, including SGLang, Megatron-LM, and related tools.
-
----
-
-## Links
-
-* **Miles GitHub**: [https://github.com/radixark/miles](https://github.com/radixark/miles)
-* **slime GitHub**: [https://github.com/THUDM/slime](https://github.com/THUDM/slime)
-
-We’re excited to see what you build — whether you choose **slime**, **Miles**, or both in different parts of your stack. 🚀
-
+```bibtex
+@misc{miles2026,
+  title        = {Miles: Enterprise-Grade Reinforcement Learning for Large-Scale Model Post-Training},
+  author       = {Miles Team},
+  year         = {2026},
+  howpublished = {\url{https://github.com/radixark/miles}}
+}
+```

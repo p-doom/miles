@@ -1,8 +1,12 @@
+import socket
+from collections import Counter
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any
 
 import torch
 import torch.distributed as dist
+from packaging.version import parse
 from torch.distributed.distributed_c10d import (
     Backend,
     PrefixStore,
@@ -13,6 +17,7 @@ from torch.distributed.distributed_c10d import (
     rendezvous,
 )
 
+from miles.utils.ft_utils.process_group_utils import GeneralPGUtil
 
 GLOO_GROUP = None
 
@@ -31,6 +36,78 @@ def get_gloo_group():
     if GLOO_GROUP is None:
         raise RuntimeError("Gloo group has not been initialized. Call _init_gloo_group() first.")
     return GLOO_GROUP
+
+
+@contextmanager
+def one_rank_at_a_time():
+    for rank in range(dist.get_world_size()):
+        if rank == dist.get_rank():
+            yield
+        dist.barrier(group=get_gloo_group())
+
+
+@contextmanager
+def one_rank_per_node_at_a_time(per_node: bool = True):
+    """Like one_rank_at_a_time, but ranks on different nodes take their turns together.
+
+    Ranks that share a node (same hostname) still enter one at a time, so node-local state such as the
+    Hugging Face modules cache has one writer at a time. The number of turns is the largest rank count on
+    one node instead of the world size, and it does not depend on how ranks are ordered across nodes.
+    The ranks agree on the mode: if any rank passes per_node=False, every rank takes one global turn,
+    as in one_rank_at_a_time, so all ranks always run the same collectives.
+    """
+    group = get_gloo_group()
+    entries = [None] * dist.get_world_size()
+    dist.all_gather_object(entries, (socket.gethostname(), per_node), group=group)
+    rank = dist.get_rank()
+    if all(entry_per_node for _, entry_per_node in entries):
+        hosts = [host for host, _ in entries]
+        my_turn = hosts[:rank].count(hosts[rank])
+        num_turns = max(Counter(hosts).values())
+    else:
+        my_turn = rank
+        num_turns = len(entries)
+    for turn in range(num_turns):
+        if turn == my_turn:
+            yield
+        dist.barrier(group=group)
+
+
+class RanksFailedError(RuntimeError):
+    pass
+
+
+def raise_if_any_rank_failed(error: BaseException | None, *, context: str = "distributed operation") -> None:
+    if isinstance(error, RanksFailedError):
+        # every rank raised it from the same agreement; gathering it again would nest N copies of it
+        raise error
+    errors = [error]
+    if dist.is_initialized():
+        errors = [None] * dist.get_world_size()
+        # waits for every rank; a rank-local failure must not leave the others in a collective
+        dist.all_gather_object(
+            errors, None if error is None else f"{type(error).__name__}: {error}", group=get_gloo_group()
+        )
+    ranks_by_error = {}
+    for rank, e in enumerate(errors):
+        if e is not None:
+            ranks_by_error.setdefault(str(e), []).append(str(rank))
+    if ranks_by_error:
+        message = f"{context} failed: " + "; ".join(
+            f"rank {','.join(ranks)}: {e}" for e, ranks in ranks_by_error.items()
+        )
+        raise RanksFailedError(message) from error
+
+
+@contextmanager
+def agree_on_failure_context(*, context: str = "distributed operation"):
+    """Every rank leaves together: a failure on any rank raises ``RanksFailedError`` on all of them."""
+    error = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    raise_if_any_rank_failed(error, context=context)
 
 
 # Copy from pytorch to allow creating multiple main groups.
@@ -74,7 +151,7 @@ def init_process_group(
     # NOTE: The pg_options parameter was renamed into backend_options in PyTorch 2.6.0
     # https://github.com/pytorch/pytorch/commit/a0c7029a75628cd5fa8df83c0de0ea98ee7fd844
     # We need to determine the appropriate parameter name based on PyTorch version
-    pg_options_param_name = "backend_options" if str(torch.__version__) >= "2.6" else "pg_options"
+    pg_options_param_name = "backend_options" if parse(torch.__version__) >= parse("2.6") else "pg_options"
     pg, _ = _new_process_group_helper(
         world_size,
         rank,
@@ -128,7 +205,7 @@ def distributed_masked_whiten(
     )
 
     # Aggregate via all_reduce within the DP group
-    dist.all_reduce(stats_tensor, group=process_group)
+    GeneralPGUtil.create(process_group).all_reduce(stats_tensor, process_group, op=dist.ReduceOp.SUM)
 
     # Calculate global stats from aggregated results
     global_sum, global_sum_sq, global_mask_sum = stats_tensor

@@ -1,16 +1,19 @@
-################################################################################
-# This file is auto-generated from the .j2 file via generate_github_workflows.py. Do not edit manually.
-################################################################################
-
+# doc-dev: docs/developer/ci/00-stage.md
+# doc-dev: docs/developer/ci/01-label.md
+# doc-dev: docs/developer/ci/02-docker-build.md
+# doc-dev: docs/developer/ci/platforms/cuda.md
 name: PR Test
 
 on:
-  # Do not run CI on push to reduce CI time
-  # push:
-  #   branches: [main]
   pull_request:
-    branches: [main]
-    types: [synchronize, labeled]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled, closed]
+  schedule:
+    # All scheduled runs use UTC. tests/ci/ci_policy.py::SCHEDULE_POLICIES maps each cron to its
+    # cadence, cluster-backend label and skipped stages: nightly on weekdays, weekly scope on the weekend.
+    - cron: '0 15 * * 1,3,5'
+    - cron: '0 15 * * 2,4'
+    - cron: '0 15 * * 6'
+    - cron: '0 15 * * 0'
   workflow_dispatch:
     inputs:
       infinite_run:
@@ -18,89 +21,418 @@ on:
         required: false
         type: boolean
         default: false
+      # Empty defaults are load-bearing: a non-empty default would count as an
+      # explicit override and shadow release-lock.json on a release branch
+      # (precedence: explicit input / PR body > lockfile > branch HEAD).
+      ci_megatron_pr:
+        description: 'Megatron-LM branch/commit (empty: release-lock.json if present, else miles-main)'
+        required: false
+        type: string
+        default: ''
+      ci_megatron_bridge_pr:
+        description: 'Megatron Bridge PR (#N), branch, tag, or commit (empty: keep the existing installation).'
+        required: false
+        type: string
+        default: ''
+      ci_sglang_pr:
+        description: 'SGLang branch/commit (empty: release-lock.json if present, else sglang-miles)'
+        required: false
+        type: string
+        default: ''
+      ci_image_tag:
+        description: 'Miles Docker image tag (default: dev)'
+        required: false
+        type: string
+        default: 'dev'
+      labels:
+        description: 'PR labels to select as, e.g. "nightly run-on-ray"; run-ci-all selects every label'
+        required: true
+        type: string
+      stages:
+        description: 'CUDA stages to run, e.g. "stage-c-8-gpu-h200" (empty: every stage)'
+        required: false
+        type: string
+        default: ''
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Git ref (branch, tag, or SHA) to test, e.g. release/v0.3.0.'
+        required: true
+        type: string
+      release_branch:
+        description: 'Group release reruns by branch while testing an immutable SHA.'
+        type: string
+      cadence:
+        description: 'Explicit CI cadence (regular/nightly/weekly/release). Release cuts use release: weekly scope, no baseline writes.'
+        required: false
+        type: string
+        default: 'release'
+      image_tag:
+        description: 'Miles Docker image tag to run suites in (e.g. a frozen dev-<timestamp> tag).'
+        required: false
+        type: string
+        default: ''
+    secrets:
+      # Only PR image builds use these. Release cuts pass the test secrets below.
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+      HF_TOKEN:
+        required: false
+      WANDB_API_KEY:
+        required: false
+      NEON_DATABASE_URL:
+        required: false
+
+permissions:
+  contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # PR updates supersede their previous run; distinct cron schedules and
+  # manual operations must not cancel one another on the default branch.
+  # The prefix is a literal, not github.workflow: in a called workflow that
+  # context resolves to the *caller's* name, which would collapse the CUDA
+  # and ROCm groups of one release-branch-cut run into the same group and
+  # let them cancel each other. Group release cuts by branch even though
+  # the suites now check out the exact commit captured by the caller.
+  group: pr-test-${{ github.event.number || github.event.schedule || inputs.release_branch || inputs.ref || github.run_id }}
   cancel-in-progress: true
 
+# `resolve-ci-policy` passes trigger-specific facts to `ci_policy.py`, which
+# owns the explicit cadence, raw labels, test scope, stage selection, and
+# fast-fail policy.
+# `run_suite.py` consumes that shared policy; GPU jobs consume the shared
+# skip list and bypass output for their job-level gates.
+#
+# Trigger type is not policy: each scheduled cron maps to an explicit cadence,
+# while workflow_dispatch selects as a PR carrying its required `labels` input.
+
 jobs:
+  resolve-ci-policy:
+    # A PR based on another branch (e.g. a stacked PR) starts CI only while it
+    # carries a `run-ci*` label; `"run-ci` in the JSON array matches a label
+    # prefix. Every other job needs this one, so skipping it skips the whole run.
+    if: |
+      github.event.action != 'closed' &&
+      (github.event_name != 'pull_request' ||
+        github.event.pull_request.base.ref == github.event.repository.default_branch ||
+        contains(toJSON(github.event.pull_request.labels.*.name), '"run-ci'))
+    runs-on: ubuntu-latest
+    outputs:
+      cadence: ${{ steps.resolve.outputs.cadence }}
+      raw_labels: ${{ steps.resolve.outputs.raw_labels }}
+      bypass_fastfail: ${{ steps.resolve.outputs.bypass_fastfail }}
+      skipped_stages: ${{ steps.resolve.outputs.skipped_stages }}
+      needs_cuda_image: ${{ steps.resolve.outputs.needs_cuda_image }}
+      needs_stage_b_cpu: ${{ steps.resolve.outputs.needs_stage_b_cpu }}
+    steps:
+      - name: Checkout repository
+        # Deliberately not inputs.ref: this job executes ci_policy.py, so it
+        # always runs the triggering commit's copy (CodeQL cache-poisoning
+        # surface). The cadence arrives via CADENCE_OVERRIDE; only the suite
+        # jobs check out the release ref.
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Collect PR changed files
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          if ! git diff --name-status -z -M HEAD^1 HEAD > "$RUNNER_TEMP/changed-files.z"; then
+            rm -f "$RUNNER_TEMP/changed-files.z"
+            echo "::warning::Unable to compute PR diff; all selected GPU stages are treated as affected."
+          fi
+      - name: Resolve CI policy inputs
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule || '' }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          # workflow_call inherits the caller's event_name, so the cadence must
+          # be passed explicitly rather than inferred from the trigger.
+          CADENCE_OVERRIDE: ${{ inputs.cadence || '' }}
+          DISPATCH_LABELS: ${{ inputs.labels || '' }}
+          DISPATCH_STAGES: ${{ inputs.stages || '' }}
+          CHANGED_FILES_PATH: ${{ runner.temp }}/changed-files.z
+        run: python -m tests.ci.ci_policy
 
-  e2e-test-short:
-    if: (github.event_name == 'workflow_dispatch') || (github.event.pull_request && contains(github.event.pull_request.labels.*.name, 'run-ci-short'))
-    runs-on: self-hosted
-    container:
-      image: radixark/miles:latest
-      options: >
-        --gpus all
-        --ipc=host
-        --shm-size=16g
-        --ulimit memlock=-1
-        --ulimit stack=67108864
-        --memory=0
-        --memory-swap=0
-        -v /data/miles_ci:/data/miles_ci
-        -v /data/miles_ci/models:/root/models
-        -v /data/miles_ci/datasets:/root/datasets
+  # Selected CUDA tests need the amd64 image after the fast CPU gate completes; the
+  # `rebuild-ci-image` label build-tests the image on a PR that selects none.
+  # `docker-decide` makes this a no-op when the inputs match the base.
+  # Nightly, weekly, and bypass-fastfail preserve their cross-stage exception.
+  docker-build-amd64:
+    needs: [resolve-ci-policy, stage-a-cpu]
+    if: |
+      always() && !cancelled() &&
+      github.event.action != 'closed' &&
+      needs.resolve-ci-policy.result == 'success' &&
+      (needs.resolve-ci-policy.outputs.needs_cuda_image == 'true' ||
+         contains(github.event.pull_request.labels.*.name, 'rebuild-ci-image')) &&
+      (needs.stage-a-cpu.result == 'success' ||
+         needs.resolve-ci-policy.outputs.bypass_fastfail == 'true')
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/_build-pr-ci-image.yml
+    with:
+      arch: amd64
+    secrets: &dockerhub-secrets
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+
+  # The same image built for arm64; a stage that runs on arm64 would require it.
+  docker-build-arm64:
+    needs: [resolve-ci-policy, stage-a-cpu]
+    if: |
+      always() && !cancelled() &&
+      github.event.action != 'closed' &&
+      needs.resolve-ci-policy.result == 'success' &&
+      (needs.resolve-ci-policy.outputs.needs_cuda_image == 'true' ||
+         contains(github.event.pull_request.labels.*.name, 'rebuild-ci-image')) &&
+      (needs.stage-a-cpu.result == 'success' ||
+         needs.resolve-ci-policy.outputs.bypass_fastfail == 'true')
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    uses: ./.github/workflows/_build-pr-ci-image.yml
+    with:
+      arch: arm64
+    secrets: *dockerhub-secrets
+
+  # Gate on this build alone. Without an `if` the default success() spans the whole
+  # dependency closure, so a stage-a-cpu failure skipped this and every GPU stage even
+  # on a nightly, whose policy sets bypass_fastfail precisely to keep them running.
+  # Only selected CUDA tests consume the resolved image.
+  resolve-ci-image-amd64:
+    needs: [resolve-ci-policy, docker-build-amd64]
+    if: |
+      always() && !cancelled() &&
+      needs.docker-build-amd64.result == 'success' &&
+      needs.resolve-ci-policy.outputs.needs_cuda_image == 'true'
+    runs-on: ubuntu-latest
+    outputs:
+      container_image: ${{ steps.resolve.outputs.container_image }}
+    steps:
+      - name: Resolve CI image
+        id: resolve
+        shell: bash
+        env:
+          PR_BODY: ${{ github.event.pull_request.body || '' }}
+          # workflow_call image_tag (a frozen release-CI tag) outranks the
+          # dispatch input, which only exists on manual runs anyway.
+          INPUT_CI_IMAGE_TAG: ${{ inputs.image_tag || github.event.inputs.ci_image_tag || '' }}
+          # Not `built`: a run that reused an unchanged image published earlier must still
+          # test against that image rather than silently falling back to the released one.
+          PR_IMAGE_AVAILABLE: ${{ needs.docker-build-amd64.outputs.tag_available }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+        run: |
+          CI_IMAGE_TAG="${INPUT_CI_IMAGE_TAG}"
+          [ -z "$CI_IMAGE_TAG" ] && [ "$PR_IMAGE_AVAILABLE" = "true" ] && CI_IMAGE_TAG="pr-${PR_NUMBER}"
+          if [ -n "$PR_BODY" ]; then
+            PR_CI_IMAGE_TAG=$(echo "$PR_BODY" | grep -m1 -oP '^ci-image-tag:\s+\K\S+' || true)
+            [ -z "$CI_IMAGE_TAG" ] && [ -n "$PR_CI_IMAGE_TAG" ] && CI_IMAGE_TAG="$PR_CI_IMAGE_TAG"
+          fi
+          [ -z "$CI_IMAGE_TAG" ] && CI_IMAGE_TAG="dev"
+          if [[ ! "$CI_IMAGE_TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$ ]]; then
+            echo "::error::ci-image-tag must be a Docker tag, not a full image name: $CI_IMAGE_TAG"
+            exit 1
+          fi
+          echo "container_image=${GITHUB_REPOSITORY}:${CI_IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Resolved CI image: ${GITHUB_REPOSITORY}:${CI_IMAGE_TAG}"
+
+  # Stage A: CPU-only fast tests (runs whenever resolve-ci-policy runs)
+  # Uses the CPU-only reusable workflow on GitHub-hosted ubuntu-latest, so
+  # fast tests do not occupy GPU-fleet runner slots.
+  stage-a-cpu:
+    needs: [resolve-ci-policy]
     strategy:
       fail-fast: false
       matrix:
-        info: [{"num_gpus": 8, "test_file": "test_quick_start_glm4_9B.py"}, {"num_gpus": 8, "test_file": "test_qwen3_30B_A3B.py"}]
-    defaults:
-      run:
-        working-directory: ${{ github.workspace }}
-    env:
-      GITHUB_COMMIT_NAME: ${{ github.sha }}_${{ github.event.pull_request.number || 'non-pr' }}
-      WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
-      MILES_TEST_ENABLE_INFINITE_RUN: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.infinite_run) || 'false' }}
+        partition_id: [0, 1, 2, 3]
+    uses: ./.github/workflows/_run-cpu-ci.yml
+    with:
+      ref: ${{ inputs.ref || '' }}
+      execute_command: >-
+        python tests/ci/run_suite.py --hw cpu --suite stage-a-cpu
+        --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size 4
+        --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
+        --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
+    secrets: &cpu-secrets
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install
-        shell: bash
-        run: cd $GITHUB_WORKSPACE && pip install -e .
-
-      - name: Execute
-        shell: bash
-        run: python tests/ci/gpu_lock_exec.py --count ${{ matrix.info.num_gpus }} -- python tests/${{ matrix.info.test_file }}
-
-  e2e-test-long:
-    if: (github.event_name == 'workflow_dispatch') || (github.event.pull_request && contains(github.event.pull_request.labels.*.name, 'run-ci-long'))
-    runs-on: self-hosted
-    container:
-      image: radixark/miles:latest
-      options: >
-        --gpus all
-        --ipc=host
-        --shm-size=16g
-        --ulimit memlock=-1
-        --ulimit stack=67108864
-        --memory=0
-        --memory-swap=0
-        -v /data/miles_ci:/data/miles_ci
-        -v /data/miles_ci/models:/root/models
-        -v /data/miles_ci/datasets:/root/datasets
+  # Stage B: CPU-only bucket for slower CPU tests that don't fit stage-a-cpu's
+  # fast budget. Waits for Stage A; skipped when resolve-ci-policy selects no
+  # Stage B CPU tests (e.g. an unlabeled PR).
+  stage-b-cpu:
+    needs: [resolve-ci-policy, stage-a-cpu]
+    if: needs.resolve-ci-policy.outputs.needs_stage_b_cpu == 'true'
     strategy:
       fail-fast: false
       matrix:
-        info: [{"num_gpus": 2, "test_file": "test_qwen2.5_0.5B_gsm8k.py"}, {"num_gpus": 2, "test_file": "test_qwen2.5_0.5B_gsm8k_async.py"}, {"num_gpus": 2, "test_file": "test_qwen3_0.6B_fsdp_colocated_2xGPU.py"}, {"num_gpus": 2, "test_file": "test_qwen3_0.6B_fsdp_distributed.py"}]
-    defaults:
-      run:
-        working-directory: ${{ github.workspace }}
-    env:
-      GITHUB_COMMIT_NAME: ${{ github.sha }}_${{ github.event.pull_request.number || 'non-pr' }}
+        partition_id: [0, 1, 2, 3]
+    uses: ./.github/workflows/_run-cpu-ci.yml
+    with:
+      ref: ${{ inputs.ref || '' }}
+      execute_command: >-
+        python tests/ci/run_suite.py --hw cpu --suite stage-b-cpu
+        --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size 4
+        --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
+        --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
+    secrets: *cpu-secrets
+
+  stage-b-2-gpu-h200:
+    needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
+    if: |
+      always() && !cancelled() &&
+      needs.resolve-ci-policy.result == 'success' &&
+      needs.resolve-ci-image-amd64.result == 'success' &&
+      !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-b-2-gpu-h200') &&
+      (needs.stage-a-cpu.result == 'success' ||
+        needs.resolve-ci-policy.outputs.bypass_fastfail == 'true')
+    strategy:
+      fail-fast: false
+      matrix:
+        partition_id: [0, 1]
+    uses: ./.github/workflows/_run-ci.yml
+    with:
+      runs_on: '["h200", "2gpu"]'
+      container_image: ${{ needs.resolve-ci-image-amd64.outputs.container_image }}
+      ref: ${{ inputs.ref || '' }}
+      execute_command: >-
+        python tests/ci/run_suite.py --hw cuda --suite stage-b-2-gpu-h200
+        --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
+        --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
+        --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
+    secrets: &cuda-secrets
       WANDB_API_KEY: ${{ secrets.WANDB_API_KEY }}
-      MILES_TEST_ENABLE_INFINITE_RUN: ${{ (github.event_name == 'workflow_dispatch' && github.event.inputs.infinite_run) || 'false' }}
+      NEON_DATABASE_URL: ${{ secrets.NEON_DATABASE_URL }}
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+  stage-c-8-gpu-h100:
+    needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
+    if: |
+      always() && !cancelled() &&
+      needs.resolve-ci-policy.result == 'success' &&
+      needs.resolve-ci-image-amd64.result == 'success' &&
+      !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-8-gpu-h100') &&
+      (needs.stage-a-cpu.result == 'success' ||
+        needs.resolve-ci-policy.outputs.bypass_fastfail == 'true')
+    strategy:
+      fail-fast: false
+      matrix:
+        partition_id: ${{ fromJSON(needs.resolve-ci-policy.outputs.cadence == 'regular' && '[0,1]' || '[0,1,2]') }}
+    uses: ./.github/workflows/_run-ci.yml
+    with:
+      runs_on: '["h100", "8gpu"]'
+      container_image: ${{ needs.resolve-ci-image-amd64.outputs.container_image }}
+      ref: ${{ inputs.ref || '' }}
+      execute_command: >-
+        python tests/ci/run_suite.py --hw cuda --suite stage-c-8-gpu-h100
+        --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
+        --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
+        --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
+    secrets: *cuda-secrets
 
-      - name: Install
-        shell: bash
-        run: cd $GITHUB_WORKSPACE && pip install -e .
+  # A Kubernetes runner holds one node and runs one shard at a time. Each shard runs on one cluster
+  # backend: one the run asks for, or another for the tests that cannot run on it (run_suite.py).
+  stage-c-8-gpu-h200:
+    needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
+    if: |
+      always() && !cancelled() &&
+      needs.resolve-ci-policy.result == 'success' &&
+      needs.resolve-ci-image-amd64.result == 'success' &&
+      !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-8-gpu-h200') &&
+      (needs.stage-a-cpu.result == 'success' ||
+        needs.resolve-ci-policy.outputs.bypass_fastfail == 'true')
+    strategy:
+      fail-fast: false
+      matrix:
+        partition_id: ${{ fromJSON(needs.resolve-ci-policy.outputs.cadence == 'regular' && '[0,1,2,3]' || '[0,1,2,3,4,5]') }}
+    uses: ./.github/workflows/_run-ci-k8s.yml
+    with:
+      runs_on: '["k8s"]'
+      num_gpus: 8
+      container_image: ${{ needs.resolve-ci-image-amd64.outputs.container_image }}
+      ref: ${{ inputs.ref || '' }}
+      execute_command: >-
+        python tests/ci/run_suite.py --hw cuda --suite stage-c-8-gpu-h200
+        --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
+        --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
+        --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
+    secrets: *cuda-secrets
 
-      - name: Execute
-        shell: bash
-        run: python tests/ci/gpu_lock_exec.py --count ${{ matrix.info.num_gpus }} -- python tests/${{ matrix.info.test_file }}
+  stage-c-4-gpu-h200:
+    needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
+    if: |
+      always() && !cancelled() &&
+      needs.resolve-ci-policy.result == 'success' &&
+      needs.resolve-ci-image-amd64.result == 'success' &&
+      !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-4-gpu-h200') &&
+      (needs.stage-a-cpu.result == 'success' ||
+        needs.resolve-ci-policy.outputs.bypass_fastfail == 'true')
+    strategy:
+      fail-fast: false
+      matrix:
+        partition_id: [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    uses: ./.github/workflows/_run-ci.yml
+    with:
+      runs_on: '["h200", "4gpu"]'
+      # Allow the long solver/verifier test, other shard tests, and setup.
+      timeout_minutes: 600
+      container_image: ${{ needs.resolve-ci-image-amd64.outputs.container_image }}
+      ref: ${{ inputs.ref || '' }}
+      execute_command: >-
+        python tests/ci/run_suite.py --hw cuda --suite stage-c-4-gpu-h200
+        --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
+        --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
+        --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
+    secrets: *cuda-secrets
+
+  stage-c-2-gpu-h200:
+    needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
+    if: |
+      always() && !cancelled() &&
+      needs.resolve-ci-policy.result == 'success' &&
+      needs.resolve-ci-image-amd64.result == 'success' &&
+      !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-2-gpu-h200') &&
+      (needs.stage-a-cpu.result == 'success' ||
+        needs.resolve-ci-policy.outputs.bypass_fastfail == 'true')
+    strategy:
+      fail-fast: false
+      matrix:
+        partition_id: [0, 1, 2, 3]
+    uses: ./.github/workflows/_run-ci.yml
+    with:
+      runs_on: '["h200", "2gpu"]'
+      container_image: ${{ needs.resolve-ci-image-amd64.outputs.container_image }}
+      ref: ${{ inputs.ref || '' }}
+      execute_command: >-
+        python tests/ci/run_suite.py --hw cuda --suite stage-c-2-gpu-h200
+        --auto-partition-id ${{ matrix.partition_id }} --auto-partition-size ${{ strategy.job-total }}
+        --cadence ${{ needs.resolve-ci-policy.outputs.cadence }}
+        --labels ${{ needs.resolve-ci-policy.outputs.raw_labels }}
+    secrets: *cuda-secrets
+
+  # Select both B200 suites into one pool of independently runnable tests.
+  stage-c-b200:
+    needs: [resolve-ci-policy, resolve-ci-image-amd64, stage-a-cpu]
+    if: |
+      always() && !cancelled() &&
+      needs.resolve-ci-policy.result == 'success' &&
+      needs.resolve-ci-image-amd64.result == 'success' &&
+      (!contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-8-gpu-b200') ||
+        !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-4-gpu-b200')) &&
+      (needs.stage-a-cpu.result == 'success' ||
+        needs.resolve-ci-policy.outputs.bypass_fastfail == 'true')
+    uses: ./.github/workflows/_run-ci-b200.yml
+    with:
+      container_image: ${{ needs.resolve-ci-image-amd64.outputs.container_image }}
+      ref: ${{ inputs.ref || '' }}
+      cadence: ${{ needs.resolve-ci-policy.outputs.cadence }}
+      raw_labels: ${{ needs.resolve-ci-policy.outputs.raw_labels }}
+      run_8_gpu: ${{ !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-8-gpu-b200') }}
+      run_4_gpu: ${{ !contains(fromJSON(needs.resolve-ci-policy.outputs.skipped_stages || '[]'), 'stage-c-4-gpu-b200') }}
+    secrets: *cuda-secrets

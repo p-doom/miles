@@ -1,10 +1,19 @@
 import torch
+
 from mbridge.core import register_model
 from mbridge.models import Qwen2MoEBridge
+from miles.backends.megatron_utils.megatron_to_hf.linear_attn_layout import (
+    gdn_heads,
+    qkv_flat_to_group_major,
+    qkv_group_major_to_flat,
+)
+from miles_plugins.mbridge.linear_attn import LinearAttentionBridgeMixin
+
+_GDN_CONV = "self_attention.linear_attn.conv1d.weight"
 
 
 @register_model("qwen3_next")
-class Qwen3NextBridge(Qwen2MoEBridge):
+class Qwen3NextBridge(LinearAttentionBridgeMixin, Qwen2MoEBridge):
     _ATTENTION_MAPPING = (
         Qwen2MoEBridge._ATTENTION_MAPPING
         | {
@@ -29,8 +38,8 @@ class Qwen3NextBridge(Qwen2MoEBridge):
             ]
         }
         | {
-            "self_attention.linear_qgkv.layer_norm_weight": ["model.layers.{layer_number}.input_layernorm.weight"],
-            "self_attention.linear_qgkv.weight": [
+            "self_attention.linear_qkv.layer_norm_weight": ["model.layers.{layer_number}.input_layernorm.weight"],
+            "self_attention.linear_qkv.weight": [
                 "model.layers.{layer_number}.self_attn.q_proj.weight",
                 "model.layers.{layer_number}.self_attn.k_proj.weight",
                 "model.layers.{layer_number}.self_attn.v_proj.weight",
@@ -41,14 +50,19 @@ class Qwen3NextBridge(Qwen2MoEBridge):
     def _weight_to_mcore_format(
         self, mcore_weights_name: str, hf_weights: list[torch.Tensor]
     ) -> tuple[list[str], list[torch.Tensor]]:
-        if "self_attention.linear_qgkv." in mcore_weights_name and "layer_norm" not in mcore_weights_name:
+        if mcore_weights_name.endswith(_GDN_CONV):
+            return qkv_flat_to_group_major(hf_weights[0], gdn_heads(self.hf_config))
+
+        if "self_attention.linear_qkv." in mcore_weights_name and "layer_norm" not in mcore_weights_name:
             # merge qkv
             assert len(hf_weights) == 3
             num_key_value_heads = self.hf_config.num_key_value_heads
             hidden_dim = self.hf_config.hidden_size
             num_attention_heads = self.hf_config.num_attention_heads
             num_querys_per_group = num_attention_heads // self.hf_config.num_key_value_heads
-            head_dim = getattr(self.hf_config, "head_dim", hidden_dim // num_attention_heads)
+            head_dim = getattr(
+                self.hf_config, "head_dim", hidden_dim // num_attention_heads
+            )  # config-access-exempt: HF checkpoints may omit explicit head dimension
             group_dim = head_dim * num_attention_heads // num_key_value_heads
             q, k, v = hf_weights
             # q k v might be tp split
@@ -75,7 +89,21 @@ class Qwen3NextBridge(Qwen2MoEBridge):
 
         return super()._weight_to_mcore_format(mcore_weights_name, hf_weights)
 
+    def _weight_to_hf_format(
+        self, mcore_weights_name: str, mcore_weights: torch.Tensor
+    ) -> tuple[list[str], list[torch.Tensor]]:
+        names, weights = super()._weight_to_hf_format(mcore_weights_name, mcore_weights)
+        if mcore_weights_name.endswith(_GDN_CONV):
+            weights = [qkv_group_major_to_flat(weights[0], gdn_heads(self.hf_config))]
+        return names, weights
+
     def _build_config(self):
+        mtp_args = {}
+        if hasattr(
+            self.hf_config, "num_nextn_predict_layers"
+        ):  # config-access-exempt: HF checkpoints may omit MTP depth
+            mtp_args["mtp_num_layers"] = self.hf_config.num_nextn_predict_layers
+
         return self._build_base_config(
             use_cpu_initialization=False,
             # MoE specific
@@ -96,5 +124,50 @@ class Qwen3NextBridge(Qwen2MoEBridge):
             moe_router_pre_softmax=False,
             qk_layernorm=True,
             # Qwen3 Next specific
-            use_gated_attention=True,
+            attention_output_gate=True,
+            moe_shared_expert_gate=True,
+            **mtp_args,
         )
+
+    def _weight_name_mapping_mcore_to_hf(self, mcore_weights_name: str) -> list[str]:
+        if "mtp" in mcore_weights_name:
+            return self._convert_mtp_param(mcore_weights_name)
+        return super()._weight_name_mapping_mcore_to_hf(mcore_weights_name)
+
+    def _convert_mtp_param(self, name: str) -> list[str]:
+        """Convert MTP layer parameters from MCore to HF format.
+
+        Megatron MTP names:  mtp.layers.{idx}.{enorm,hnorm,eh_proj,final_layernorm,...}
+        HF/SGLang MTP names: mtp.{fc,pre_fc_norm_embedding,pre_fc_norm_hidden,norm,...}
+                             mtp.layers.{idx}.{decoder layer components}
+        """
+        parts = name.split(".")
+        mtp_layer_idx = parts[2]  # mtp.layers.{idx}
+
+        direct_mappings = {
+            f"mtp.layers.{mtp_layer_idx}.enorm.weight": "mtp.pre_fc_norm_embedding.weight",
+            f"mtp.layers.{mtp_layer_idx}.hnorm.weight": "mtp.pre_fc_norm_hidden.weight",
+            f"mtp.layers.{mtp_layer_idx}.eh_proj.weight": "mtp.fc.weight",
+            f"mtp.layers.{mtp_layer_idx}.final_layernorm.weight": "mtp.norm.weight",
+        }
+
+        if name in direct_mappings:
+            return [direct_mappings[name]]
+
+        _mtp_inner = next((p for p in ("transformer_layer", "mtp_model_layer") if p in name), None)
+        if _mtp_inner is not None:
+            proxy_name = name.replace(
+                f"mtp.layers.{mtp_layer_idx}.{_mtp_inner}",
+                f"decoder.layers.{mtp_layer_idx}",
+            )
+
+            if "self_attention" in proxy_name or "input_layernorm.weight" in proxy_name:
+                convert_names = super()._weight_name_mapping_attention(proxy_name)
+            elif "mlp" in proxy_name or "pre_mlp_layernorm" in proxy_name:
+                convert_names = super()._weight_name_mapping_mlp(proxy_name)
+            else:
+                raise NotImplementedError(f"Unsupported transformer component in MTP: {name}")
+
+            return [cn.replace(f"model.layers.{mtp_layer_idx}", f"mtp.layers.{mtp_layer_idx}") for cn in convert_names]
+
+        raise NotImplementedError(f"Unsupported MTP parameter name: {name}")

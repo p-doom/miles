@@ -177,6 +177,7 @@ settings.json
 .pypirc
 
 wandb/
+!/tests/snapshots/runtime_config/variants/*/wandb/
 outputs/
 local/
 **/rollout_data/
@@ -188,7 +189,10 @@ local/
 .idea
 *.iml
 
-glm/
 _examples_synced/
 .env
 .DS_Store
+
+.humanize/
+
+charts/*/charts/

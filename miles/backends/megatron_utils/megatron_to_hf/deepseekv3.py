@@ -3,6 +3,17 @@ import re
 import torch
 
 
+_NATIVE_DSA_ATTENTION_MAPPING = {
+    "self_attention.core_attention.indexer.linear_wq_b.weight": "indexer.wq_b.weight",
+    "self_attention.core_attention.indexer.linear_wk.weight": "indexer.wk.weight",
+    "self_attention.core_attention.indexer.linear_weights_proj.weight": "indexer.weights_proj.weight",
+    "self_attention.core_attention.indexer.k_norm.weight": "indexer.k_norm.weight",
+    "self_attention.core_attention.indexer.k_norm.bias": "indexer.k_norm.bias",
+    "self_attention.q_layernorm.weight": "q_a_layernorm.weight",
+    "self_attention.kv_layernorm.weight": "kv_a_layernorm.weight",
+}
+
+
 def convert_deepseekv3_to_hf(args, name, param):
     if name == "module.module.embedding.word_embeddings.weight":
         return [("model.embed_tokens.weight", param)]
@@ -21,6 +32,11 @@ def convert_deepseekv3_to_hf(args, name, param):
     match = re.match(decoder_layers_pattern, name)
     if match:
         layer_idx, rest = match.groups()
+
+        if rest in _NATIVE_DSA_ATTENTION_MAPPING:
+            # Native Megatron applies indexer RoPE in HF order; only the Miles
+            # indexer below stores the reordered channels.
+            return [(f"model.layers.{layer_idx}.self_attn.{_NATIVE_DSA_ATTENTION_MAPPING[rest]}", param)]
 
         # experts
         expert_pattern = r"mlp.experts\.(.+)\.weight(\d+)"
@@ -66,6 +82,32 @@ def convert_deepseekv3_to_hf(args, name, param):
             return [(f"model.layers.{layer_idx}.self_attn.q_a_proj.weight", param)]
         elif rest == "self_attention.linear_q_up_proj.layer_norm_weight":
             return [(f"model.layers.{layer_idx}.self_attn.q_a_layernorm.weight", param)]
+
+        # indexer
+        elif rest == "self_attention.wq_b.weight":
+            wq_b = param
+            if args.indexer_rope_interleave:
+                wq_b = wq_b.view(-1, 128, wq_b.shape[-1])  # hard code 128
+                wq_b = torch.cat([wq_b[:, 64:], wq_b[:, :64]], dim=1).view(-1, wq_b.shape[-1])
+            return [(f"model.layers.{layer_idx}.self_attn.indexer.wq_b.weight", wq_b)]
+        elif rest == "self_attention.wk.weight":
+            wk = param
+            if args.indexer_rope_interleave:
+                wk = torch.cat([wk[64:], wk[:64]], dim=0).view(-1, wk.shape[-1])
+            return [(f"model.layers.{layer_idx}.self_attn.indexer.wk.weight", wk)]
+        elif rest == "self_attention.weights_proj.weight":
+            return [(f"model.layers.{layer_idx}.self_attn.indexer.weights_proj.weight", param)]
+        elif rest == "self_attention.k_norm.weight":
+            knorm_weight = param
+            if args.indexer_rope_interleave:
+                knorm_weight = torch.cat([knorm_weight[64:], knorm_weight[:64]], dim=0)
+            return [(f"model.layers.{layer_idx}.self_attn.indexer.k_norm.weight", knorm_weight)]
+        elif rest == "self_attention.k_norm.bias":
+            knorm_bias = param
+            if args.indexer_rope_interleave:
+                knorm_bias = torch.cat([knorm_bias[64:], knorm_bias[:64]], dim=0)
+            return [(f"model.layers.{layer_idx}.self_attn.indexer.k_norm.bias", knorm_bias)]
+
         elif rest == "self_attention.linear_q_up_proj.weight":
             return [(f"model.layers.{layer_idx}.self_attn.q_b_proj.weight", param)]
         elif rest == "self_attention.linear_qkv.bias":
@@ -107,5 +149,23 @@ def convert_deepseekv3_to_hf(args, name, param):
             return [(f"model.layers.{layer_idx}.mlp.gate.weight", param)]
         elif rest == "mlp.router.expert_bias":
             return [(f"model.layers.{layer_idx}.mlp.gate.e_score_correction_bias", param)]
+
+    mtp_layer_pattern = r"module\.module\.mtp\.layers\.(\d+)\.(.+)"
+    match = re.match(mtp_layer_pattern, name)
+    if match:
+        layer_idx, rest = match.groups()
+        layer_idx = int(layer_idx) + args.num_layers
+        if rest == "eh_proj.weight":
+            return [(f"model.layers.{layer_idx}.eh_proj.weight", param)]
+        elif rest == "enorm.weight":
+            return [(f"model.layers.{layer_idx}.enorm.weight", param)]
+        elif rest == "hnorm.weight":
+            return [(f"model.layers.{layer_idx}.hnorm.weight", param)]
+        elif rest == "final_layernorm.weight":
+            return [(f"model.layers.{layer_idx}.shared_head.norm.weight", param)]
+        else:
+            name = f"module.module.decoder.layers.{layer_idx}.{rest}"
+            name = name.replace("transformer_layer.", "").replace("mtp_model_layer.", "")
+            return convert_deepseekv3_to_hf(args, name, param)
 
     raise ValueError(f"Unknown parameter name: {name}")
