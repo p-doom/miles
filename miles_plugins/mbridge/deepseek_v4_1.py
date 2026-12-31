@@ -1,4 +1,9 @@
+from pathlib import Path
+
 from megatron.core.transformer.enums import AttnBackend
+
+from miles_plugins.mbridge.deepseek_v41_packed import load_packed
+from miles_plugins.models.deepseek_v4_1.packed_rows import packed_config
 
 from mbridge.core import register_model
 
@@ -76,6 +81,11 @@ class DeepseekV41Bridge(DeepseekV4Bridge):
         if "hyper_connection" in mcore_weights_name or "v41_engram" in mcore_weights_name:
             return self._weight_name_mapping_other(mcore_weights_name)
         return super()._weight_name_mapping_mcore_to_hf(mcore_weights_name)
+
+    def load_weights(self, models, weights_path, memory_efficient=False):
+        if packed_config(self.hf_config):
+            return load_packed(self, models, Path(weights_path))
+        return super().load_weights(models, weights_path, memory_efficient=memory_efficient)
 
     def _build_config(self):
         hf = self.hf_config

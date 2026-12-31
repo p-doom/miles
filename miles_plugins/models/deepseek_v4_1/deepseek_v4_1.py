@@ -33,6 +33,7 @@ from miles.kernels.hyper_connection.mhc import mhc_aggregate, mhc_mix
 from miles.kernels.position.rope import apply_rotary_emb
 from miles.kernels.quant.fake_quant import fake_quant_compressed_kv
 from miles.utils.hf_utils.config import load_hf_config
+from miles_plugins.models.deepseek_v4_1.packed_rows import packed_config
 from miles_plugins.models.deepseek_v4.ops.cp_utils import (
     all_gather_cp,
     get_freqs_cis_for_cp,
@@ -744,4 +745,9 @@ def get_dsv41_spec(args, config, vp_stage, *, multimodal: bool = False):
                 submodules, MoESubmodules
             ), "DeepSeek-V4.1 carries an image routing bias on every layer, so none of them may be dense"
             submodules.router = DeepSeekV41Router
+    if packed_config(hf_config):
+        # Only the CUDA packed recipe imports the TE implementation.
+        from miles_plugins.models.deepseek_v4_1.mxfp4_experts import install_packed_experts
+
+        install_packed_experts(args, config, block_spec)
     return block_spec

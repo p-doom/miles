@@ -278,6 +278,7 @@ class WeightUpdater:
         checksums = {name: {} for name, _ in adapters} if self.is_lora and self.args.check_lora_weight_equal else None
         # a full gather gives rank 0 the whole adapter; a PP-local sync splits it across senders
         records_checksums = protocol.is_sender and (driver or not self._hf_weight_iterator.placement.gather_pp)
+        payload_bytes = base_bytes = 0
         with timer("update_weights_implementation"):
             pbar = tqdm(desc=f"[{protocol.group_name}] Update weights", total=0) if protocol.is_sender else None
             for index, bucket in enumerate(
@@ -296,6 +297,11 @@ class WeightUpdater:
                 if protocol.is_sender or not self._hf_weight_iterator.placement.gather_ep:
                     if checksums is not None and records_checksums:
                         record_lora_checksums(bucket, checksums)
+                        for key, tensor in bucket:
+                            if ":" in key:
+                                payload_bytes += tensor.nbytes
+                            else:
+                                base_bytes += tensor.nbytes
                     protocol.send_bucket(bucket)
                     if pbar is not None:
                         pbar.update(1)
@@ -309,6 +315,16 @@ class WeightUpdater:
             _mark_cells_errored_on_any_rank(cell_updaters)
             if protocol.use_weight_update_session and driver:
                 end_weight_update(cell_updaters, expected_lora_checksums=checksums)
+                if checksums is not None:
+                    logger.info(
+                        "LoRA sync completed version=%s sync_base=%s adapter_bytes=%d base_bytes=%d checksums=%d sample=%s",
+                        weight_version,
+                        sync_base,
+                        payload_bytes,
+                        base_bytes,
+                        sum(map(len, checksums.values())),
+                        next(((key, digest) for group in checksums.values() for key, digest in group.items() if ".lora_B." in key), None),
+                    )
                 set_weight_version(cell_updaters, weight_version)
                 maybe_resume_engines(self.args, active_updaters)
             _mark_cells_errored_on_any_rank(cell_updaters)
